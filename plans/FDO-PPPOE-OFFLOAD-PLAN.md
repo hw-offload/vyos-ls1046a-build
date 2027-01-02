@@ -46,7 +46,7 @@ produces IPv6 PTB in the tested configuration. Keep MSS clamping recommended.
 | Kill switch | Live 1→0 removes PPPoE HW records, SW forwards, 0→1 reoffloads; no stale SID |
 | Resources | Fragment-pool exhaustion and long mixed-size soak; no RX-deaf port, error/SYNC growth or persistent resource delta |
 | PPPoE over VLAN (G2, implemented 2026-10-29, HW gate pending) | `pppoeN` over `ethX.V`: decap and encap records published, wire capture shows `8100 V / 8864 sid / 0021`, HW hit both directions, `.156` rerun of the 2026-10-20 cell now in HW |
-| Current unsupported combinations | VLAN on the LAN side of a PPPoE flow, QinQ under PPPoE, PCP≠0 session tags, and a HW-stripped session tag return `-EOPNOTSUPP` before publication and forward in software |
+| Current unsupported combinations | More than one tag, or an 802.1ad tag, on the LAN side of a PPPoE flow, QinQ under PPPoE, PCP≠0 session tags, and a HW-stripped session tag return `-EOPNOTSUPP` before publication and forward in software |
 
 The old single-session flap and fragmentation probes are archived successes,
 not substitutes for the unrun 10,000-cycle/exhaustion gates.
@@ -157,8 +157,8 @@ emits `VLAN_POP` for the ingress tag and `PPPOE_PUSH` followed by
   `create_vlan_ins_hm()`, which takes `info->eth_type`. Kernel fixup F-272
   makes the 0x42 word carry the running `l2_eth_type`; records without 0x43
   are byte-identical. The flow must carry exactly the `VLAN_PUSH` of the
-  session tag. A tagged LAN side (`VLAN_POP` on an encap flow) stays in
-  software.
+  session tag. One 802.1Q tag on the LAN side is taken off or put on in
+  hardware; more tags stay in software.
 - **MTU**: F-262 is unchanged. The route MTU is the ppp MTU (1492). The tag
   sits outside the Ethernet MTU, and the 0217 96-byte RX margin covers the
   12-byte growth.

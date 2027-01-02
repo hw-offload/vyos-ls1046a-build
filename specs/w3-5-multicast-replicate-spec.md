@@ -1,6 +1,6 @@
 # W3-5 (`G6` / `#25`): Multicast Offload (`REPLICATE_PKT` `0x02`) Specification
 
-**Status: Bounded replication-group model, IPv4/IPv6 multicast MAC derivation, port-down pruning, and `table_full` exhaustion host tests landed; IPv4 routed replication works on silicon; fixes for three defects found there await a board test (A11).**
+**Status: Bounded replication-group model, IPv4/IPv6 multicast MAC derivation, port-down pruning, and `table_full` exhaustion host tests landed; IPv4 routed replication works on silicon; routed and bridged groups are proven on both channels (A11).**
 
 ## 1. Architecture & Hard Bounds
 
@@ -20,7 +20,7 @@ taken from the vendor ASK `cdx` source and the FDO kernel tree. None of them is
 yet proven on FDO silicon; the board proofs at the end are the acceptance gate.
 §1 states the approved decisions (A9).
 
-The held control-plane prototype (default off, `fdo.mc_offload=0`) defines the
+The control plane (`fdo.mc_offload`, default on) defines the
 group model, refusal reasons and port-down parking. It left the hardware table
 undefined; this addendum is that definition.
 
@@ -340,13 +340,14 @@ option that writes MURAM or programs a KeyGen scheme was taken.
 - **D5. Mechanism.** Recommended: ehash `REPLICATE_PKT`, not the Frame
   Replicator.
 
-Implementation (default off, `fdo.mc_offload=1` at load):
+Implementation (default on; `fdo.mc_offload=0` at load turns it off):
 
 - `F-355` (`fman_pcd.c`) adds `fman_pcd_fe_mc_root_add()` and
   `fman_pcd_fe_mc_root_update()` for `FMAN_PCD_FE_OWNER_MC` (`0x05`) roots in
   the ingress port's ROUTED table. The encoders live in
   `include/linux/fsl/fman_pcd_mc.h`. The root carries no `0x3000` statistics
-  flag (F-189), so MFC counters are not fed from hardware.
+  flag (F-189). The microcode counts packets and bytes in the record anyway;
+  the worker adds them to the MFC entry once a second and before a delete.
 - A root is one UDP stream: the 50-byte routed key with `(S, G)` and the UDP
   ports. A `(*,G)` group installs one root per observed `(S, ports)`.
 - `fdo_mc.c` learns a stream at `NF_INET_POST_ROUTING` (last priority), once
@@ -366,10 +367,13 @@ Implementation (default off, `fdo.mc_offload=1` at load):
   - Root deletes run through `fdo_mc_dev_quiesce()` on port disarm, CEETM
     pre-change and unregister.
 - Phase 1 refusals:
-  - `refused_host`: the router itself is a member on the ingress. The
+  - `refused_host`: the router itself is a member on the ingress or on an
+    egress. The
     worker re-checks this once a second, so a host join can take up to 1 s
     to withdraw a root.
   - `refused_ttl_threshold`: an MFC vif threshold other than 1.
+  - `refused_oif`: an `(S,G)` entry whose parent vif is itself an egress of
+    the `(*,G)` entry the kernel also applies.
   - `refused_xfrm_policy`: an OUT or FWD IPsec policy exists.
   - TTL punting is off (`ttl_punt=0`): expiring packets would be replicated.
   - `refused_mtu`: a member MTU below the ingress MTU.
@@ -398,20 +402,22 @@ All proofs on cold device A, eth3 only, never eth0, low-rate traffic only.
 
 ### A11. Board results
 
-DUT1, `2026.12.31-2221-rolling` (6.18.71), cold boot, ingress eth3, IPv4, 100 packets/s, sequence-numbered, IP and UDP checksums verified at the receivers. `trixie` has not been tested with `mc_offload=1`.
+Cold boots, ingress eth3, sequence-numbered packets, IP and UDP checksums verified at the receivers, `rolling` (6.18) on DUT1 and `trixie` (7.4) on DUT2.
 
 | Test | Result |
 | --- | --- |
-| P1 | Pass: 26,996 bytes of MURAM free before and after |
-| P2 | Pass with two and three members: one copy per frame and port, TTL 16 to 15, MAC `01:00:5e:...`, no reordering; the MFC packet count stands still while the root is installed |
-| P3 | Not run (8 members). A VLAN member is refused (`refused_oif`) |
-| P4 | Shrinking the set swaps the chain without loss. Growth deletes the root and relearns in software, which loses packets on every member because of defect 1 |
-| P5 | Pass at this rate: chain swaps and root deletes under traffic, no FMan error, stall or SYNC timeout |
-| P6 | Not run (bridged groups are not installed) |
-| P7 | IPv6 fails (defect 2). A member MTU below the ingress MTU withdraws the root, and restoring it reinstalls |
-| P8 | Port down fails (defect 3); the other members lose nothing. Live roots hold a reference on `fdo.ko`; unload was not attempted |
+| P1 | Pass: MURAM free bytes are the same before and after |
+| P2 | Pass: one copy per frame and member, TTL one lower, MAC `01:00:5e:...`, no reordering |
+| P3 | Pass with 8 tagged members: 640,000 of 640,000 copies on `rolling`, 256,000 of 256,000 on `trixie` |
+| P4 | Pass: shrinking swaps the chain without loss; growth relearns in software |
+| P5 | Pass: chain swaps and root deletes under traffic, no FMan error, stall or SYNC timeout |
+| P6 | Pass: bridged groups 15,000 of 15,000 |
+| P7 | Pass: IPv6 groups install. A member MTU below the ingress MTU withdraws the root, and restoring it reinstalls |
+| P8 | Pass: a member that goes down leaves the chain and the others lose nothing. Live roots hold a reference on `fdo.ko`; unload was not attempted |
+| Counters | The MFC packet and byte counts match the traffic: 30,000 packets, 20,355,000 bytes |
+| Host join on an egress port, `ttl_punt=0` | The root is withdrawn at once and comes back afterwards |
 
-Defects found in that image. All three are fixed in the source and covered by host tests; the board test is pending.
+Defects found on the board and fixed. The fixes are covered by host tests and passed on the board:
 
 1. **Software-forwarded multicast is dropped on 6.18, also with `mc_offload=0`.** 200 of 200 packets lost from a cold boot. `ipmr_forward_finish()` and `ip6mr_forward2_finish()` do not call `skb_clear_tstamp()` as `ip_forward()` does, so `fq` reads the wall-clock receive timestamp as a send time and drops the packet (`FQ_HORIZON_LIMIT`, `horizon_drops`). With the offload on, this loses the packets sent before a root is installed (about 11 at 100 packets/s) and every packet of a refused group. IPv6 behaved the same (1,200 of 1,200 lost). Fix: `fixes/188-ipmr-clear-receive-timestamp.patch`, `rolling` only. On 7.4, `fq` converts the timestamp to the monotonic clock and IPv4 passed 200 of 200.
 2. **IPv6 groups are never offloaded.** `fdo_mc_mfc_event()` and `fdo_mc_vif_event()` compare the table with `RT_TABLE_DEFAULT` (253); the ip6mr default is `RT6_TABLE_DFLT`, which is `RT6_TABLE_MAIN` (254). Entries counted as `refused_mroute_table`. Fix: `fdo_mc_dflt_table()`.

@@ -1,6 +1,6 @@
 # W3-2 (`G12` / `#22`): QinQ / 802.1ad Stacked VLAN Offload Specification
 
-**Status: default off (`qinq_offload=0`). Routed push of two 802.1Q tags is proven on a cold-booted board: hardware record hits, both tags on the wire, TTL decremented. Two-tag ingress stays in software because `fdo_parse_action()` refuses a second `VLAN_POP`. Bridged QinQ (two 802.1Q tags, plain bridge) is forwarded with both tags intact. 802.1ad is not verified. Do not enable by default until the containment in §1.1 is verified on a board.**
+**Status: default on (`qinq_offload`), with the containment in §1.1 verified on both routers. Routed push of two 802.1Q tags is proven on a cold-booted board: hardware record hits, both tags on the wire, TTL decremented. Two-tag ingress stays in software because `fdo_parse_action()` refuses a second `VLAN_POP`. Bridged QinQ (two 802.1Q tags, plain bridge) is forwarded with both tags intact. Routed push of an 802.1ad tag over an 802.1Q tag runs in hardware on both channels, 9.29 Gbit/s on `rolling` (`fixes/4102`: the kernel otherwise hides 802.1ad tags from the driver, and the hardware sends the packets without the outer tag). 802.1ad ingress stays in software.**
 
 ## 1. KeyGen & Single-Tag Invariant
 
@@ -35,5 +35,5 @@ The routed key holds only the outer TCI (`gec[6]`). A frame tagged 100 + 10 ther
 ## 3. Staged Cold-Boot Verification Order (device A)
 
 1. Routed 802.1Q-in-802.1Q (`0x8100` + `0x8100`).
-2. Routed 802.1ad-in-802.1Q (`0x88A8` + `0x8100`) after `FMPR_PxCTPID` confirmation.
+2. Routed 802.1Q-in-802.1ad (`0x88A8` + `0x8100`): push done; ingress after `FMPR_PxCTPID` confirmation.
 3. QinQ bridging (`br0`), asserting single-tag records remain byte-identical.

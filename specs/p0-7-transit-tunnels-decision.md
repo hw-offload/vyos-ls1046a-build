@@ -16,7 +16,9 @@ Should FDO (formerly ASK2) add hardware offload for transit ESP, GRE, IPIP, and 
    - **Terminated 6in4 / 4in6** (`sit` / `ip6_tnl` via `ndo_fill_forward_path`) is already scoped in Wave 3 (`W3-3`, G11).
    - **Software forwarding headroom on LS1046A:** Unencrypted transit ESP/GRE/IPIP/6in4 packets pass through standard L3 forwarding on 4× Cortex-A72 without crypto work (~2–4 Gbit/s in software, or line-rate via VPP AF_XDP on ports owned by VPP).
 
-## Decision: **DEFER / NO-GO for FDO v1**
+## Decision: implemented, opt-in
 
-- **Decision:** Keep transit ESP, GRE, IPIP, and 6in4 on the Linux kernel software path (`fallback_reason: unsupported_feature`). Do **not** add an out-of-tree non-`nf_flowtable` hook or a 3-tuple transit table in FDO.
-- **Re-open trigger:** Revisit only if either (a) upstream Linux `nf_flowtable` adds first-class non-TCP/UDP flow offload, or (b) Wave 3 (`W3-5` multicast) already provisions and qualifies a 3-tuple ehash table on silicon and an operator workload demonstrates a concrete transit-tunnel bottleneck that software forwarding cannot carry.
+- **Decision:** `fdo.ko` offloads forwarded, untranslated ESP (IPv4 and IPv6) and GRE, IPIP and 6in4 over IPv4 with `transit_offload=1`. The default is off.
+- **Why not on by default:** upstream `nf_flowtable` has no flows for these protocols, so FDO learns them from its own netfilter hook and carries their aging and firewall revocation itself.
+- **Key:** address pair and protocol. ESP has a class of its own; the others use the routed table. The parser ends at the outer header for these protocols (`F-365`), so the inner packet never becomes part of the key. A port that terminates an offloaded IPsec SA gives its ESP class to that SA, and a port with an armed tunnel strip class forwards transit 6in4 in software.
+- **Proof:** both channels, cold boot; GRE ran at 9.26 Gbit/s with one of 8.5 million packets at the CPU. Host checks: `tests/test_w3_6_transit.py`.

@@ -1,6 +1,6 @@
 # W1-8: ESP Transport-Mode Offload Specification
 
-W1-8 adds ESP transport mode to the CAAM packet offload. Tunnel mode (W1-1 to W1-7) is unchanged. The prototype (commit `76ac54e3`) added the policy gate behind the `ipsec_transport` module parameter and the per-frame override encoder. This document defines the three parts it left undefined: the PDB layout and flags, the per-frame override, and the inbound finish. They are implemented as decided in section 5 and stay off by default; section 6 lists the board proof still required.
+W1-8 adds ESP transport mode to the CAAM packet offload. Tunnel mode (W1-1 to W1-7) is unchanged. The prototype (commit `76ac54e3`) added the policy gate behind the `ipsec_transport` module parameter and the per-frame override encoder. This document defines the three parts it left undefined: the PDB layout and flags, the per-frame override, and the inbound finish. They are implemented as decided in section 5 and on by default (`ipsec_transport`); section 6 has the board proof.
 
 ## 1. Scope
 
@@ -163,7 +163,7 @@ Both routers, cold boot, `ipsec_transport=1`, images `2026.12.31-2221-rolling` (
 | Test | Result |
 | --- | --- |
 | K1 | Pass, 16 of 16: GCM-128, GCM-256, CBC-128+HMAC-SHA256 and CTR-128+HMAC-SHA256, IPv4 and IPv6, both routers. All pings answered (56 B and 1300 B), packet counts match on both ends, only ESP on the wire |
-| K2 | Not run: the driver refuses these frames. The refusal works both ways for IPv4 options and IPv6 hop-by-hop headers: 3 of 3 counted (`XfrmOutStateProtoError`, `XfrmInStateProtoError`) and dropped, nothing sent in clear, later traffic unaffected |
+| K2 | Pass on both routers (lab images on 6.18.68 and 7.4.0, cold boot): IPv4 Router Alert and NOPs of 4 bytes, IPv6 hop-by-hop, destination options and both, 8 to 96 bytes, GCM-128 and CBC-128+HMAC-SHA256, out and in against software ESP, 50 of 50 each with the options intact. 8-byte IPv4 options and 104-byte IPv6 headers are refused, counted (`XfrmOutStateProtoError`, `XfrmInStateProtoError`) and dropped, nothing in clear |
 | K3 | Pass for windows 32 and 64, IPv4 and IPv6: replayed and out-of-window packets dropped and counted in `XfrmInStateSeqError`, no valid packet refused. Window 128 is refused at SA creation, so ARS `10` stays untested |
 | K4 | Not applicable (S/G input) |
 | K5 | Pass: an offloaded ESN tunnel with window 128 forwarded 906-907 Mbit/s alone and 897-898 Mbit/s with transport SAs carrying pings (120 of 120 answered), under 1 % CPU in both cases. Paced at 600 Mbit/s the tunnel had no retransmits |
