@@ -64,6 +64,16 @@ int main(void)
 	CHECK(fman_pcd_mc_members_check(m, FMAN_PCD_MC_MAX_MEMBERS + 1) == -EINVAL);
 	m[3].tx_fqid = m[1].tx_fqid;
 	CHECK(fman_pcd_mc_members_check(m, 4) == -EEXIST);
+	m[3].vlan_tci = 20;	/* a VLAN on the port of m[1] */
+	CHECK(fman_pcd_mc_members_check(m, 4) == 0);
+	m[1].vlan_tci = 0xe000 | 20;	/* the same VLAN at another priority */
+	CHECK(fman_pcd_mc_members_check(m, 4) == -EEXIST);
+	m[1].vlan_tci = 0xe000;	/* a priority tag has no VID */
+	CHECK(fman_pcd_mc_members_check(m, 4) == -EINVAL);
+	m[1].vlan_tci = 0x0fff;
+	CHECK(fman_pcd_mc_members_check(m, 4) == -EINVAL);
+	m[1].vlan_tci = 0;
+	m[3].vlan_tci = 0;
 	m[3].tx_fqid = 0x1003;
 	m[2].eth_type = 0x86dd;
 	CHECK(fman_pcd_mc_members_check(m, 4) == -EINVAL);	/* mixed */
@@ -79,19 +89,30 @@ int main(void)
 
 	/* Member with a successor, then the terminator. */
 	memset(r, 0, sizeof(r));
-	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0x0000001234567800ULL,
+	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0, 0x0000001234567800ULL,
 					0x0000001234567540ULL) == 0);
 	dump("member_next", r);
 	memset(r, 0, sizeof(r));
 	m[1] = mem(0xabcdef, 0x86dd);
 	m[1].dst[0] = 0x33;
 	m[1].dst[1] = 0x33;
-	CHECK(fman_pcd_mc_encode_member(r, &m[1], 0, 0x0000000087654340ULL) == 0);
+	CHECK(fman_pcd_mc_encode_member(r, &m[1], 0, 0, 0x0000000087654340ULL) == 0);
 	dump("member_last", r);
-	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0x1004, 0) == -EINVAL);
+	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0, 0x1004, 0) == -EINVAL);
+	m[0].vlan_tci = 0xa014;
+	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0, 0, 0) == -EINVAL);
+	memset(r, 0, sizeof(r));
+	CHECK(fman_pcd_mc_encode_member(r, &m[0], 0x7f012340,
+					0x0000001234567800ULL,
+					0x0000001234567540ULL) == 0);
+	dump("member_vlan", r);
+	CHECK(FMAN_PCD_MC_MEMBER_CTX_PTR_OFF + FMAN_PCD_MC_MEMBER_VLAN_LEN + 8 <=
+	      FMAN_PCD_MC_REC_USED);
 
 	for (i = 0; i < sizeof(key); i++)
 		key[i] = (u8)(0xa0 + i);
+	CHECK(fman_pcd_mc_encode_root(r, key, 0x0800, 0x10, 0x200, 0) == -EINVAL);
+	key[46] = 0x01;	/* VID 0x1cf */
 	memset(r, 0, sizeof(r));
 	CHECK(fman_pcd_mc_encode_root(r, key, 0x0800, 0x00123456,
 				      0x0000004000000200ULL,

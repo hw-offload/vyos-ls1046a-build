@@ -36,8 +36,10 @@ fdo-y := \
 	fdo_flow_offload.o \
 	fdo_xfrm.o \
 	fdo_tunnel.o \
+	fdo_mss.o \
 	fdo_caam.o \
 	fdo_bridge.o \
+	fdo_bridge_mc.o \
 	fdo_neigh.o \
 	fdo_op.o \
 	fdo_stats.o \

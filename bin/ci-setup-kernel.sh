@@ -931,6 +931,26 @@ else
     echo "ERROR: $XFRM_SA_ORDER_PATCH missing"; exit 1
 fi
 
+# W3-6: the flowtable carries forwarded ESP, IPIP and IPv6-in-IP by address pair,
+# as it does GRE (fdo.transit_offload). From we-are-mono/ASK, kernel patch 174.
+NF_FLOW_TRANSIT_PATCH="$COMMON_FIXES_DIR/189-nf-flow-offload-transit-tunnels.patch"
+if [ -f "$NF_FLOW_TRANSIT_PATCH" ]; then
+    echo "### Staging $(basename "$NF_FLOW_TRANSIT_PATCH") (forwarded tunnels enter the flowtable)"
+    cp "$NF_FLOW_TRANSIT_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $NF_FLOW_TRANSIT_PATCH missing"; exit 1
+fi
+
+# fdo.ko keeps each side's advertised TCP segment size in the conntrack
+# (fdo_mss.c), to offload into a tunnel or an SA only what fits.
+NF_CT_TCP_MSS_PATCH="$COMMON_FIXES_DIR/190-nf-conntrack-tcp-mss.patch"
+if [ -f "$NF_CT_TCP_MSS_PATCH" ]; then
+    echo "### Staging $(basename "$NF_CT_TCP_MSS_PATCH") (conntrack has room for the TCP MSS)"
+    cp "$NF_CT_TCP_MSS_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $NF_CT_TCP_MSS_PATCH missing"; exit 1
+fi
+
 # IPsec 2g: a flow through an XFRM interface (VyOS vti) carries its SA, which
 # fdo.ko needs (fdo.ipsec_vti). It changes lines of 176, 186 and board/4034, so
 # its number has to sort after the board patches.
@@ -940,6 +960,26 @@ if [ -f "$NF_FLOW_XFRMI_PATCH" ]; then
     cp "$NF_FLOW_XFRMI_PATCH" "$KERNEL_PATCHES/"
 else
     echo "ERROR: $NF_FLOW_XFRMI_PATCH missing"; exit 1
+fi
+
+# W3-3: 186 also over a VLAN device, a bridge or a PPPoE session. Changes lines
+# of 4100.
+NF_FLOW_TNL_UNDERLAY_PATCH="$COMMON_FIXES_DIR/4101-nf-flow-offload-tunnel-underlay.patch"
+if [ -f "$NF_FLOW_TNL_UNDERLAY_PATCH" ]; then
+    echo "### Staging $(basename "$NF_FLOW_TNL_UNDERLAY_PATCH") (6in4/4in6 over a tagged or PPPoE WAN)"
+    cp "$NF_FLOW_TNL_UNDERLAY_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $NF_FLOW_TNL_UNDERLAY_PATCH missing"; exit 1
+fi
+
+# The flowtable described an 802.1ad tag to the driver as an empty action, and
+# the hardware sent the packets without that tag. Comes after 4101, same code.
+NF_FLOW_8021AD_PATCH="$COMMON_FIXES_DIR/4102-nf-flow-offload-8021ad-tags.patch"
+if [ -f "$NF_FLOW_8021AD_PATCH" ]; then
+    echo "### Staging $(basename "$NF_FLOW_8021AD_PATCH") (802.1ad tags reach the driver)"
+    cp "$NF_FLOW_8021AD_PATCH" "$KERNEL_PATCHES/"
+else
+    echo "ERROR: $NF_FLOW_8021AD_PATCH missing"; exit 1
 fi
 
 # A5: 802.3ad logged "speed changed to 0" at KERN_ERR on every ordinary
@@ -3344,6 +3384,20 @@ if [ -f drivers/net/ethernet/freescale/fman/fman_pcd.c ]; then
     # F-363: rate-limit the QMan invalid-enqueue details a hardware drop rule raises per packet.
     python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_363.py" 2>&1
     python3 "${GITHUB_WORKSPACE}/tests/test_f363_qman_err_ratelimit.py" "$(pwd)" 2>&1
+    # F-364: soft-parser punts pass the CPU punt policer (checked by test-f332-miss-rss.py below).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_364.py" 2>&1
+    # F-365: the same programs end the parse of forwarded tunnels at the outer header (fdo.transit_offload).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_365.py" 2>&1
+    # F-366: strip 6in4/4in6 in hardware, outer CE marks punted, size check on inserts (fdo.tunnel_offload).
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_366.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f366_tunnel_strip.py" "$(pwd)" 2>&1
+    # F-367: receive frames whose headers end beyond the parse window instead of dropping them.
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_367.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f367_parse_limit.py" "$(pwd)" 2>&1
+    # F-368: hardware drop rules discard without a QMan error interrupt per packet.
+    python3 "${GITHUB_WORKSPACE}/bin/kernel-fixups/F_368.py" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_f368_drop_queue.py" "$(pwd)" 2>&1
+    python3 "${GITHUB_WORKSPACE}/tests/test_8021ad_flow_rule.py" "$(pwd)" 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-f332-miss-rss.py" "$(pwd)" 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-fman-disarm.py" "$(pwd)" --only fman_disarm,fman_prepared_disarm,fman_workspace_disarm,fman_arm_table,fman_kg_arm_order 2>&1
     python3 "${GITHUB_WORKSPACE}/bin/test-fe-stats-lock.py" "$(pwd)" 2>&1

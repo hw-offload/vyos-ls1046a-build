@@ -640,7 +640,8 @@ typedef unsigned int gfp_t;
 #define JRSTA_CCBERR_ERRID_ICVCHK 0x0a
 struct ip_esp_hdr { u32 spi, seq_no; };
 struct xfrm_offload { u32 orig_mac_len; };
-struct sk_buff { u8 *head, *data, *end, *net, *mac, *trans; unsigned int len; int ip_summed; struct xfrm_offload *xo; };
+struct sk_buff { u8 *head, *data, *end, *net, *mac, *trans; unsigned int len; int ip_summed; struct xfrm_offload *xo; u16 nhoff; };
+#define IP6CB(s) (s)
 static struct xfrm_offload *xfrm_offload(struct sk_buff *s) { return s->xo; }
 static bool skb_mac_header_was_set(const struct sk_buff *s) { return s->mac != NULL; }
 static int skb_mac_header_len(const struct sk_buff *s) { return s->net - s->mac; }
@@ -682,7 +683,7 @@ static int caam_qi_enqueue_cmd(struct device *d, struct caam_drv_req *req, u32 c
 """
 
 JOB_HARNESS = r"""
-static u32 sec_status; static struct caam_esp_sa sa; static bool encrypting, in_v6;
+static u32 sec_status, last_cmd; static struct caam_esp_sa sa; static bool encrypting, in_v6;
 /* A SEC that xors, byte by byte in stream order, as the real one works in place. */
 static int caam_qi_enqueue_cmd(struct device *d, struct caam_drv_req *req, u32 cmd)
 {
@@ -694,10 +695,14 @@ static int caam_qi_enqueue_cmd(struct device *d, struct caam_drv_req *req, u32 c
 	if (fail_enqueue)
 		return -EAGAIN;
 	if (sa.transport) {	/* legacy protocol: the IP header stays, its NH byte and length change */
-		const unsigned int ihl = sa.outer_v6 ? 40 : 20, hlen = 8 + sa.iv_len;
-		u8 *nhb = out + (sa.outer_v6 ? 6 : 9), proto;
+		/* RM 9-13/9-14: DPOVRD names length, NH OFFSET and next header, else the PDB does */
+		const unsigned int ihl = cmd ? cmd >> 16 & 0xff : sa.outer_v6 ? 40 : 20, hlen = 8 + sa.iv_len;
+		const unsigned int nho = cmd ? cmd >> 8 & 0xff : 1;
+		u8 *nhb = out + (!sa.outer_v6 ? 9 : nho > 1 ? nho * 8 : 6), proto;
 
-		assert(!cmd);
+		last_cmd = cmd;
+		assert(!cmd || (cmd >> 24 == 0x80 && nho && (cmd & 0xff) == (encrypting ? 50 : 0)));
+		assert(ihl <= (sa.outer_v6 ? 136 : 24) && nhb < out + ihl);
 		if (encrypting) {	/* RM 9.1.4: header and payload gathered, ESP inserted between them */
 			struct qm_sg_entry *sg = (void *)(uintptr_t)req->fd_sgt[1].a;
 			u8 *p = (u8 *)(uintptr_t)sg[1].a;
@@ -726,7 +731,7 @@ static int caam_qi_enqueue_cmd(struct device *d, struct caam_drv_req *req, u32 c
 			if (sa.outer_v6)
 				assert((in[0] >> 4) == 6 && in_len == 40u + ntohs(((const struct ipv6hdr *)in)->payload_len));
 			else
-				assert(in[0] == 0x45 && in_len == ntohs(((struct iphdr *)in)->tot_len));
+				assert(in[0] == (0x40 | ihl / 4) && in_len == ntohs(((struct iphdr *)in)->tot_len));
 			plain = ct_len - 2 - (ct[ct_len - 2] ^ 0x5a);
 			proto = ct[ct_len - 1] ^ 0x5a;
 			assert(out_len >= ihl + ct_len - 2);
@@ -740,7 +745,7 @@ static int caam_qi_enqueue_cmd(struct device *d, struct caam_drv_req *req, u32 c
 		} else {
 			((struct iphdr *)out)->tot_len = htobe16(n);
 			((struct iphdr *)out)->check = 0;
-			((struct iphdr *)out)->check = ip_fast_csum(out, 5);
+			((struct iphdr *)out)->check = ip_fast_csum(out, ihl / 4);
 		}
 		req->cbk(req, sec_status);
 		return 0;
@@ -952,12 +957,16 @@ int main(void)
 
 	/* W1-8 transport: XFRM's header stays in place, S/G out, in place back in. */
 	for (unsigned int v6 = 0; v6 < 2; v6++)
+	for (unsigned int x = 0; x < (v6 ? 3 : 2); x++)
 	for (unsigned int k = 0; k < ARRAY_SIZE(kinds); k++)
 	for (unsigned int len = 0; len <= 1400; len += 23) {
-		const unsigned int ihl = v6 ? 40 : 20, hlen = 8 + kinds[k][0];
+		/* plain; one option word, or hop-by-hop; hop-by-hop and 88 B of destination options */
+		static const u8 ihls[2][3] = { { 20, 24 }, { 40, 48, 136 } }, nhs[2][3] = { { 9, 9 }, { 6, 40, 48 } };
+		static const u32 cmds[2][3] = { { 0, 0x80180100 }, { 0, 0x80300500, 0x80880600 } };
+		const unsigned int ihl = ihls[v6][x], nh = nhs[v6][x], hlen = 8 + kinds[k][0];
 		const u8 proto = v6 ? 17 : 6;
 		unsigned int tail;
-		u8 hdr[40];
+		u8 hdr[136];
 		struct sk_buff s = { .head = room + 64 };
 
 		sa = (struct caam_esp_sa){ .transport = true, .outer_v6 = v6, .inner_family = v6 ? AF_INET6 : AF_INET,
@@ -966,30 +975,35 @@ int main(void)
 		memset(hdr, 0, sizeof(hdr));
 		if (v6) {
 			struct ipv6hdr *h = (void *)hdr;
-			h->version = 6; h->payload_len = htons(len); h->nexthdr = proto; h->hop_limit = 64;
+			h->version = 6; h->payload_len = htons(ihl - 40 + len); h->nexthdr = x ? 0 : proto; h->hop_limit = 64;
 			h->saddr[0] = htonl(0x20010db8); h->daddr[0] = htonl(0x20010db8); h->daddr[3] = 2;
+			if (x) { hdr[40] = x == 1 ? proto : 60; hdr[42] = 1; hdr[43] = 4; }
+			if (x == 2) { hdr[48] = proto; hdr[49] = 10; hdr[50] = 1; hdr[51] = 84; }
 		} else {
 			struct iphdr *h = (void *)hdr;
-			h->version = 4; h->ihl = 5; h->tot_len = htons(ihl + len); h->ttl = 64; h->protocol = proto;
+			if (x) { hdr[20] = 0x94; hdr[21] = 4; }	/* Router Alert */
+			h->version = 4; h->ihl = ihl / 4; h->tot_len = htons(ihl + len); h->ttl = 64; h->protocol = proto;
 			h->id = 77; h->saddr = htonl(0xc0000201); h->daddr = htonl(0xc0000202);
-			h->check = ip_fast_csum(h, 5);
+			h->check = ip_fast_csum(h, ihl / 4);
 		}
 		for (unsigned int i = 0; i < len; i++) orig[i] = i * 13 + len;
 		memset(room, 0xa5, sizeof(room));
 		/* after xfrm{4,6}_transport_output(): header moved down, a gap for ESP and IV */
-		s.net = s.head; s.data = s.net + ihl + hlen; s.mac = s.net + (v6 ? 6 : 9); s.len = len;
+		s.net = s.head; s.data = s.net + ihl + hlen; s.mac = s.net + nh; s.len = len;
 		s.end = s.data + len + tail;
 		memcpy(s.net, hdr, ihl);
 		memcpy(s.data, orig, len);
 		encrypting = true; sec_status = 0; expanded = 0; out_skb = NULL;
 		assert(caam_esp_output(&sa, &s) == -EINPROGRESS && out_skb == &s && !result && !expanded);
+		assert(last_cmd == (x ? cmds[v6][x] | 50 : 0));
 		assert(s.data == s.net && s.len == ihl + hlen + len + tail);
 		if (v6) {
-			assert(ipv6_hdr(&s)->nexthdr == 50 && ntohs(ipv6_hdr(&s)->payload_len) == s.len - 40);
+			assert(s.net[nh] == 50 && ntohs(ipv6_hdr(&s)->payload_len) == s.len - 40);
 			assert(!memcmp(s.net, hdr, 4) && !memcmp(s.net + 7, hdr + 7, 33));
+			if (x) assert(s.net[6] == 0 && !memcmp(s.net + nh + 1, hdr + nh + 1, ihl - nh - 1));
 		} else {
-			assert(ip_hdr(&s)->protocol == 50 && ntohs(ip_hdr(&s)->tot_len) == s.len && !ip_fast_csum(s.net, 5));
-			assert(!memcmp(s.net, hdr, 2) && !memcmp(s.net + 4, hdr + 4, 5) && !memcmp(s.net + 12, hdr + 12, 8));
+			assert(ip_hdr(&s)->protocol == 50 && ntohs(ip_hdr(&s)->tot_len) == s.len && !ip_fast_csum(s.net, ihl / 4));
+			assert(!memcmp(s.net, hdr, 2) && !memcmp(s.net + 4, hdr + 4, 5) && !memcmp(s.net + 12, hdr + 12, ihl - 12));
 		}
 		for (int i = 0; i < 64; i++) assert(room[i] == 0xa5 && s.end[i] == 0xa5);
 		assert(!jobs && !mapped);
@@ -999,10 +1013,11 @@ int main(void)
 			struct xfrm_offload xo = { .orig_mac_len = 0 };
 
 			s.mac = s.net - 14;
+			s.nhoff = nh;
 			s.xo = &xo;
 			encrypting = false; in_skb = NULL;
 			assert(caam_esp_input(&sa, &s) == -EINPROGRESS && in_skb == &s && result == proto);
-			assert(xo.orig_mac_len == 14);
+			assert(xo.orig_mac_len == 14 && last_cmd == cmds[v6][x]);
 			s.xo = NULL;
 		}
 		assert(s.trans == s.net && s.data == s.net + ihl && s.len == len && !memcmp(s.data, orig, len));
@@ -1010,21 +1025,27 @@ int main(void)
 		for (int i = 0; i < 64; i++) assert(room[i] == 0xa5 && s.end[i] == 0xa5);
 		assert(!jobs && !mapped);
 	}
-	{	/* refusals: no wrong offset ever reaches the SEC (T2, pending K2) */
+	{	/* refusals: no wrong offset ever reaches the SEC (T2) */
 		struct sk_buff s = { .head = room, .end = room + 2048, .data = room + 200, .len = 100 }, t;
 		struct esp_job *job;
 
 		memset(room, 0, sizeof(room));
 		for (unsigned int v6 = 0; v6 < 2; v6++) {
-			const unsigned int ihl = v6 ? 40 : 20, hlen = 16, opt = v6 ? 8 : 4;
+			const unsigned int ihl = v6 ? 40 : 20, hlen = 16, opt = v6 ? 104 : 8;
 
 			sa = (struct caam_esp_sa){ .transport = true, .outer_v6 = v6, .inner_family = v6 ? AF_INET6 : AF_INET,
 						   .iv_len = 8, .block_len = 4, .icv_len = 16 };
 			encrypting = true;
 			s.net = s.data - ihl - hlen; s.mac = s.net + (v6 ? 6 : 9);
 			memset(s.net, 0, ihl); s.net[0] = v6 ? 0x60 : 0x45;
-			t = s; t.net -= opt; t.mac -= opt; t.net[0] = v6 ? 0x60 : 0x46;
-			assert(caam_esp_output(&sa, &t) == -EOPNOTSUPP);		/* options, extension headers */
+			t = s; t.net -= opt; t.mac = t.net + (v6 ? 40 : 9); t.net[0] = v6 ? 0x60 : 0x47;
+			assert(caam_esp_output(&sa, &t) == -EOPNOTSUPP);		/* past the SEC's 4 and 96 bytes */
+			if (v6) {	/* the NH byte outside an extension header, or off its first byte */
+				t = s; t.net -= 8; t.net[0] = 0x60;
+				t.mac = t.net + 6; assert(caam_esp_output(&sa, &t) == -EINVAL);
+				t.mac = t.net + 41; assert(caam_esp_output(&sa, &t) == -EINVAL);
+				t.mac = t.net + 48; assert(caam_esp_output(&sa, &t) == -EINVAL);
+			}
 			t = s; t.net += 4; assert(caam_esp_output(&sa, &t) == -EINVAL);
 			t = s; t.mac++; assert(caam_esp_output(&sa, &t) == -EINVAL);
 			s.net[0] = v6 ? 0x45 : 0x60; t = s; assert(caam_esp_output(&sa, &t) == -EINVAL);
@@ -1037,7 +1058,11 @@ int main(void)
 
 			encrypting = false;
 			s.net = s.data - ihl; memset(s.net, 0, ihl); s.net[0] = v6 ? 0x60 : 0x45;
-			t = s; t.net -= opt; assert(caam_esp_input(&sa, &t) == -EOPNOTSUPP);
+			s.nhoff = 6; s.net[v6 ? 6 : 9] = 50;
+			t = s; t.net -= opt; t.nhoff = 40; t.net[0] = v6 ? 0x60 : 0x47;
+			assert(caam_esp_input(&sa, &t) == -EOPNOTSUPP);
+			t = s; s.net[v6 ? 6 : 9] = 17; assert(caam_esp_input(&sa, &t) == -EINVAL);	/* not ESP */
+			s.net[v6 ? 6 : 9] = 50;
 			t = s; t.net += 4; assert(caam_esp_input(&sa, &t) == -EINVAL);
 			t = s; t.len = hlen + 1 + sa.icv_len; assert(caam_esp_input(&sa, &t) == -EINVAL);	/* too short */
 			s.net[0] = v6 ? 0x45 : 0x60; t = s; assert(caam_esp_input(&sa, &t) == -EINVAL);
@@ -1055,7 +1080,7 @@ int main(void)
 				else
 					((struct iphdr *)t.net)->tot_len = htons(bad == 2 ? 81 : bad == 1 ? 19 : 80);
 				job = qi_cache_alloc(0); memset(job, 0, sizeof(*job));
-				job->skb = &t; job->req.drv_ctx = &sa.qi; job->hdr_len = ihl; job->outer_v6 = v6;
+				job->skb = &t; job->req.drv_ctx = &sa.qi; job->hdr_len = ihl; job->outer_v6 = v6; job->nh_pos = v6 ? 6 : 9;
 				job->out_len = ihl + 60;
 				esp_trs_input_job_done(&job->req, bad ? 0 : 0x2000000a);
 				assert(in_skb == &t && result == (bad ? -EINVAL : -EBADMSG));
@@ -1092,7 +1117,11 @@ def test_packets_from_a_cpu_stay_inside_their_buffer(tmp_path):
     ("if (xo)", "if (0)"),
     ("dma_to_qm_sg_one(&job->sgt[0], job->dma, ihl, 0);", "dma_to_qm_sg_one(&job->sgt[0], job->dma, ihl + 4, 0);"),
     ("__skb_trim(skb, len - job.hdr_len);", "__skb_trim(skb, len);"),
-    ("return off > (int)(ihl + hlen) ? -EOPNOTSUPP : -EINVAL;", "return -EINVAL;"),
+    ("nh_off = nh_pos / 8;", "nh_off = nh_pos;"),
+    ("ihl > ESP_TRS_IHL4_MAX", "ihl > 60"),
+    ("ihl > ESP_TRS_IHL6_MAX", "ihl > 160"),
+    ("IPPROTO_ESP, &cmd);", "0, &cmd);"),
+    ("nexthdr = skb_network_header(skb)[job.nh_pos];", "nexthdr = skb_network_header(skb)[6];"),
     ("len >= job.hdr_len && len <= job.out_len", "len >= job.hdr_len"),
 ])
 def test_the_packet_test_notices_known_mistakes(tmp_path, old, new):
@@ -1407,12 +1436,6 @@ TRANSPORT_HARNESS = r"""
 """ + XFRM_HARNESS.split("#include <assert.h>", 1)[1].split("#include \"params.h\"")[0].replace(
     "static bool fdo_ipsec_ccm_test;", "static bool fdo_ipsec_ccm_test, fdo_ipsec_transport;") + r"""
 #include "trs.h"
-static struct fdo_xfrm_trs_hdr h;
-static int hdr(const u8 *ip, unsigned int len, u8 family, bool encap)
-{
-	memset(&h, 0xa5, sizeof(h));
-	return fdo_xfrm_trs_hdr(ip, len, family, encap, &h);
-}
 int main(void)
 {
 	union { struct xfrm_algo_aead a; char room[sizeof(struct xfrm_algo_aead) + 20]; } gcm = {
@@ -1427,7 +1450,6 @@ int main(void)
 		.aead = &gcm.a, .inner_mode.family = AF_INET,
 		.xso = { XFRM_DEV_OFFLOAD_OUT, XFRM_DEV_OFFLOAD_PACKET } }, t;
 	static const u8 other[] = { XFRM_MODE_BEET, XFRM_MODE_ROUTEOPTIMIZATION, XFRM_MODE_IN_TRIGGER, 5 };
-	u8 ip[192] = { 0x45, [9] = IPPROTO_UDP };
 	unsigned int i;
 
 	/* admission: off by default, on only through the parameter */
@@ -1459,59 +1481,14 @@ int main(void)
 	assert(!fdo_xfrm_mode_check(&t, false));
 	t.inner_mode.family = 0; assert(fdo_xfrm_mode_check(&t, true) == -EOPNOTSUPP);
 
-	/* IPv4: the frame's own header, options included */
-	assert(!hdr(ip, 28, AF_INET, true) && h.len == 20 && h.nh_off == 1 && h.nexthdr == IPPROTO_UDP);
-	assert(fdo_xfrm_trs_dpovrd(&h, true) == 0x80140132);
-	ip[0] = 0x46;
-	assert(!hdr(ip, 32, AF_INET, true) && h.len == 24 && fdo_xfrm_trs_dpovrd(&h, true) == 0x80180132);
-	ip[0] = 0x4f;
-	assert(!hdr(ip, 60, AF_INET, true) && h.len == 60);
-	assert(hdr(ip, 59, AF_INET, true) == -EINVAL);
-	ip[0] = 0x44; assert(hdr(ip, 64, AF_INET, true) == -EINVAL);
-	ip[0] = 0x65; assert(hdr(ip, 64, AF_INET, true) == -EINVAL);
-	ip[0] = 0x46; ip[9] = IPPROTO_ESP;
-	assert(!hdr(ip, 64, AF_INET, false) && h.len == 24 && fdo_xfrm_trs_dpovrd(&h, false) == 0x80180100);
-	ip[9] = IPPROTO_UDP; assert(hdr(ip, 64, AF_INET, false) == -EPROTO);
-
-	/* IPv6: the extension headers Linux keeps ahead of ESP */
-	memset(ip, 0, sizeof(ip)); ip[0] = 0x60; ip[6] = IPPROTO_TCP;
-	assert(!hdr(ip, 60, AF_INET6, true) && h.len == 40 && h.nh_off == 1 &&
-	       fdo_xfrm_trs_dpovrd(&h, true) == 0x80280132);
-	ip[6] = NEXTHDR_HOP; ip[40] = NEXTHDR_ROUTING; ip[41] = 0; ip[48] = NEXTHDR_DEST; ip[49] = 1;
-	ip[64] = IPPROTO_UDP;
-	assert(!hdr(ip, 80, AF_INET6, true) && h.len == 64 && h.nh_off == 6 && h.nexthdr == NEXTHDR_DEST &&
-	       fdo_xfrm_trs_dpovrd(&h, true) == 0x80400632);
-	ip[40] = NEXTHDR_DEST; ip[48] = IPPROTO_UDP; ip[49] = 0;
-	assert(!hdr(ip, 64, AF_INET6, true) && h.len == 56 && h.nh_off == 6 && h.nexthdr == IPPROTO_UDP &&
-	       fdo_xfrm_trs_dpovrd(&h, true) == 0x80380632);
-	ip[6] = NEXTHDR_ROUTING;
-	assert(!hdr(ip, 64, AF_INET6, true) && h.len == 48 && h.nh_off == 5 && h.nexthdr == NEXTHDR_DEST);
-	ip[6] = NEXTHDR_HOP; ip[40] = IPPROTO_UDP; ip[41] = 3;
-	assert(hdr(ip, 64, AF_INET6, true) == -EINVAL);
-	ip[41] = 10; assert(!hdr(ip, 192, AF_INET6, true) && h.len == FDO_XFRM_TRS_HDR_MAX);
-	ip[41] = 11; assert(hdr(ip, 192, AF_INET6, true) == -E2BIG);
-	assert(hdr(ip, 39, AF_INET6, true) == -EINVAL);
-	ip[0] = 0x45; assert(hdr(ip, 192, AF_INET6, true) == -EINVAL); ip[0] = 0x60;
-	ip[6] = NEXTHDR_ROUTING; ip[40] = NEXTHDR_DEST; ip[41] = 0; ip[48] = IPPROTO_ESP;
-	assert(!hdr(ip, 72, AF_INET6, false) && h.len == 56 && h.nh_off == 6 &&
-	       fdo_xfrm_trs_dpovrd(&h, false) == 0x80380600);
-	ip[48] = IPPROTO_UDP; assert(hdr(ip, 72, AF_INET6, false) == -EPROTO);
-	ip[6] = IPPROTO_ESP; assert(!hdr(ip, 72, AF_INET6, false) && h.len == 40 && h.nh_off == 1);
-	assert(hdr(ip, 72, AF_INET6 + 1, false) == -EINVAL);
 	return 0;
 }
 """
 
 
-def test_esp_transport_mode_is_gated_and_described(tmp_path):
-    """W1-8: transport SAs only behind ipsec_transport, and the DPOVRD each frame needs."""
-    source = XFRM.read_text()
-    header = (XFRM.parent / "include/fdo_internal.h").read_text()
-    trs = re.search(r"^#define FDO_XFRM_TRS_HDR_MAX.*?^struct fdo_xfrm_trs_hdr \{.*?^};\n", header, re.MULTILINE | re.DOTALL)
-    assert trs, "fdo_internal.h has no struct fdo_xfrm_trs_hdr"
-    (tmp_path / "trs.h").write_text(trs.group() + xfrm_admission(source) + "".join(
-        re.search(rf"^{head}\(.*?^}}\n", source, re.MULTILINE | re.DOTALL).group()
-        for head in (r"int fdo_xfrm_trs_hdr", r"u32 fdo_xfrm_trs_dpovrd")))
+def test_esp_transport_mode_is_gated(tmp_path):
+    """W1-8: transport SAs only behind ipsec_transport."""
+    (tmp_path / "trs.h").write_text(xfrm_admission(XFRM.read_text()))
     build_and_run(tmp_path, TRANSPORT_HARNESS)
 
 
@@ -2029,6 +2006,8 @@ typedef uint64_t u64;
 #define VLAN_HLEN 4
 #define max(a, b) ((a) > (b) ? (a) : (b))
 #define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+#define min_not_zero(a, b) (!(a) ? (b) : !(b) ? (a) : (a) < (b) ? (a) : (b))
+static unsigned int tcp_ip;
 {rx_max}
 #define FDO_IPSEC_MIN_MTU {m_min.group(1)}
 #define FDO_IPSEC_MAX_IN_MTU {m_in.group(1)}
@@ -2111,6 +2090,16 @@ int main(void)
     assert(run_check(&vlan, &vlan, 1400, false, true, &k) == -EOPNOTSUPP);
     phys.mtu = 1400;
     assert(run_check(&vlan, &vlan, 1400, false, true, &k) == -EOPNOTSUPP);
+    /* TCP whose segments fit is admitted; one byte more is not, nor a larger port bound. */
+    phys.mtu = vlan.mtu = 1500;
+    tcp_ip = 1426;
+    assert(run_check(&phys, NULL, 1426, false, true, &k) == 0 && k.egress_mtu == 1426);
+    assert(run_check(&phys, NULL, 1426, true, false, &k) == 0);
+    assert(run_check(&phys, NULL, 1425, false, true, &k) == -EOPNOTSUPP);
+    tcp_ip = 9000;
+    assert(run_check(&phys, NULL, 1508, false, true, &k) == 0);
+    assert(run_check(&phys, NULL, 1507, false, true, &k) == -EOPNOTSUPP);
+    tcp_ip = 0;
     /* Contrast: IPv4 inner/nexthop allows log_mtu > emtu (relies on O/H 0x05 frag). */
     assert(run_check(&phys, NULL, 1300, false, false, &k) == 0 && k.egress_mtu == 1300);
 
@@ -2136,6 +2125,7 @@ def test_w1_6a_xfrm_quiesce_and_mtu_races(tmp_path):
     fn_qscope = grab(r"^static int fdo_xfrm_port_quiesce_scope\(.*?^\}\n")
     fn_quiesce = grab(r"^int fdo_xfrm_port_quiesce\(.*?^\}\n")
     fn_esp_oh = grab(r"^static u16 fdo_xfrm_esp_overhead\(.*?^\}\n")
+    fn_unclaim = grab(r"^static void fdo_xfrm_esp_unclaim\(.*?^\}\n")
     fn_add = grab(r"^static int fdo_xfrm_state_add\(.*?^\}\n")
     fn_event = grab(r"^static int fdo_xfrm_netdev_event\(.*?^\}\n")
 
@@ -2317,6 +2307,7 @@ struct fdo_xfrm_sa {{
     bool to_cp_retained;
     u8 family, inner_family, wan_port;
     u8 esp_class_idx;
+    u8 esp_claim_port;
     u8 oh_esp_class_idx;
     u8 natt_in_table_idx;
     u8 natt_in_slot;
@@ -2366,6 +2357,9 @@ static int fdo_hw_dev_port(struct net_device *d, u8 *port)
 {{ *port = (d->name[0] == 'w') ? 0x10 : 0x11; return 0; }}
 static u8 fdo_hw_port_family_mask(u8 port) {{ (void)port; return FDO_FAM_V4; }}
 static int fdo_hw_g4_esp_ensure(u8 port, u8 *idx) {{ (void)port; *idx = 1; return 0; }}
+static int esp_released;
+static void __attribute__((unused)) fdo_hw_g4_esp_release(u8 port) {{ (void)port; esp_released++; }}
+static int __attribute__((unused)) fdo_hw_g4_esp_takeover(u8 port, u8 *idx) {{ return fdo_hw_g4_esp_ensure(port, idx); }}
 static int fdo_xfrm_params(const struct xfrm_state *x, struct caam_esp_params *p)
 {{ (void)x; memset(p, 0, sizeof(*p)); p->encap = true; p->cipher = "rfc4106(gcm(aes))"; p->icv_len = 16; return 0; }}
 static int fdo_steer_params(const struct xfrm_state *x, struct net_device *dev, u8 port,
@@ -2433,6 +2427,7 @@ static void fdo_xfrm_sa_release(struct work_struct *w) {{ (void)w; }}
 {fn_qscope}
 {fn_quiesce}
 {fn_esp_oh}
+{fn_unclaim}
 {fn_add}
 {fn_event}
 
@@ -2991,7 +2986,7 @@ struct fdo_xfrm_sa {{
     struct list_head list, esp_list, oh_esp_list, oh_natt_node;
     u64 id;
     bool outer_v6, natt, out_esp_record_live, esp_record_live, oh_release_deferred;
-    u8 family, inner_family, wan_port, esp_class_idx, oh_esp_class_idx;
+    u8 family, inner_family, wan_port, esp_class_idx, esp_claim_port, oh_esp_class_idx;
     u16 esp_oh, oh_esp_mtu;
     __be16 sport, dport;
     union {{ __be32 saddr; __be32 saddr6[4]; }};
@@ -3302,6 +3297,7 @@ def test_w1_6c_natt_inbound_16_spi_limit_and_fallback(tmp_path):
                  + fn_in_add)
     fn_in_del = grab(xfrm_src, r"^static int fdo_xfrm_in_natt_del_locked\(struct fdo_xfrm_sa \*sa\)\n\{.*?^\}\n")
     fn_esp_oh = grab(xfrm_src, r"^static u16 fdo_xfrm_esp_overhead\(.*?^\}\n")
+    fn_unclaim = grab(xfrm_src, r"^static void fdo_xfrm_esp_unclaim\(.*?^\}\n")
     fn_add = grab(xfrm_src, r"^static int fdo_xfrm_state_add\(.*?^\}\n")
 
     harness = f"""
@@ -3493,7 +3489,7 @@ struct fdo_xfrm_sa {{
     u64 id;
     u32 if_id, pcpu_num;
     bool encap, outer_v6, natt, out_steered, out_esp_record_live, in_steered, esp_record_live, to_cp_retained, natt_del_failed, in_release_deferred, oh_release_deferred;
-    u8 family, inner_family, wan_port, esp_class_idx, oh_esp_class_idx, natt_in_table_idx, natt_in_slot;
+    u8 family, inner_family, wan_port, esp_class_idx, esp_claim_port, oh_esp_class_idx, natt_in_table_idx, natt_in_slot;
     u16 vlan_tag, esp_oh, oh_esp_mtu;
     __be16 sport, dport;
     union {{ __be32 saddr; __be32 saddr6[4]; }};
@@ -3545,6 +3541,9 @@ static unsigned long fdo_hw_get_enq_fe_off(void) {{ return 0x54000UL; }}
 static int fdo_hw_dev_port(struct net_device *d, u8 *port) {{ (void)d; *port = 0x10; return 0; }}
 static u8 fdo_hw_port_family_mask(u8 port) {{ (void)port; return FDO_FAM_V4; }}
 static int fdo_hw_g4_esp_ensure(u8 port, u8 *idx) {{ (void)port; *idx = 1; return 0; }}
+static int esp_released;
+static void __attribute__((unused)) fdo_hw_g4_esp_release(u8 port) {{ (void)port; esp_released++; }}
+static int __attribute__((unused)) fdo_hw_g4_esp_takeover(u8 port, u8 *idx) {{ return fdo_hw_g4_esp_ensure(port, idx); }}
 static int fdo_hw_natt_table_get(u8 port, u8 *idx) {{ (void)port; *idx = 2; return 0; }}
 static int fman_pcd_port_icid(struct fman *fm, u8 port) {{ (void)fm; (void)port; return 0x3f; }}
 static u8 bman_get_bpid(struct bman_pool *p) {{ return p->bpid; }}
@@ -3617,6 +3616,7 @@ static int fman_pcd_fe_natt_del(struct fman *fm, u8 port, u8 tbl, const u8 *k, u
 {fn_addr_cp}
 {fn_build_natt}
 {fn_in_find}
+{fn_unclaim}
 {fn_in_prep}
 {fn_in_add}
 {fn_in_del}
@@ -3869,7 +3869,7 @@ struct fdo_xfrm_sa {{
     struct list_head list, esp_list, oh_esp_list, oh_natt_node;
     u64 id;
     bool outer_v6, natt, out_esp_record_live, oh_release_deferred;
-    u8 family, inner_family, wan_port, esp_class_idx, oh_esp_class_idx;
+    u8 family, inner_family, wan_port, esp_class_idx, esp_claim_port, oh_esp_class_idx;
     u16 esp_oh, oh_esp_mtu;
     __be16 sport, dport;
     union {{ __be32 saddr; __be32 saddr6[4]; }};
@@ -4335,10 +4335,13 @@ def test_w1_6f_sec_rate_policer_control_and_fe_wiring(tmp_path):
     assert m_sec, "missing W1-6f SEC policer section in fdo_hw.c"
     sec_code = m_sec.group(0)
     sec_code = re.sub(r"^(?:module_param_|MODULE_PARM_DESC).*?\n", "", sec_code, flags=re.MULTILINE)
+    sec_code = re.sub(r"^#else\n.*?(?=^#endif)", "", sec_code, flags=re.MULTILINE | re.DOTALL)
     sec_code = re.sub(r"^#(?:if|else|endif).*\n", "", sec_code, flags=re.MULTILINE)
 
     m_defs = re.search(r"#define FDO_SEC_PLCR_ID.*?#define FDO_SEC_PLCR_BURST_MAX\s+\d+U", hdr_src, re.DOTALL)
     assert m_defs
+    punt_defs = "".join(re.findall(r"^#define FDO_PUNT_PLCR_\w+\s[^\n]*\n", hdr_src + hw_src, re.MULTILINE))
+    assert "FDO_PUNT_PLCR_ID" in punt_defs
 
     harness = f"""
 #include <assert.h>
@@ -4363,6 +4366,7 @@ typedef uint64_t u64;
 #define FMAN_PCD_PLCR_POST_FE_NIA 0x26U
 
 {m_defs.group(0)}
+{punt_defs}
 
 struct mutex {{ int held; }};
 #define DEFINE_MUTEX(name) struct mutex name = {{ 0 }}
@@ -4407,6 +4411,11 @@ static struct fman_pcd_plcr_hw_profile last_hw;
 static u8 last_port_id, last_profile_id;
 static int install_calls, destroy_calls, flush_out_calls, dl_reg, dl_unreg;
 static u32 sim_g, sim_y, sim_r;
+/* The punt policer shares the devlink instance; here it is off. */
+static bool fdo_punt_rate_enable;
+static unsigned int fdo_punt_rate_pir, fdo_punt_rate_pbs, punt_sets;
+static int fdo_punt_rate_set(struct fdo_hw_pcd *h, u32 rate, u32 burst) {{ (void)h; (void)rate; (void)burst; punt_sets++; return 0; }}
+static u64 fdo_punt_rate_drops_get(struct fdo_hw_pcd *h) {{ (void)h; return 77; }}
 
 static struct fdo_hw_pcd *fdo_hw_pcd_get(void) {{ return &fake_pcd; }}
 static struct fman_pcd *fman_get_pcd(struct fman *f) {{ return &f->pcd; }}
@@ -4469,14 +4478,15 @@ int main(void) {{
     /* 1. Init installs defaults (740000/1060000/32/64), pkt_mode + no_pmr on slot 254, devlink id 2. */
     assert(!fdo_hw_sec_plcr_get(&pp));
     fdo_hw_sec_plcr_init();
-    assert(install_calls == 1 && dl_reg == 1);
+    fdo_hw_devlink_init();
+    assert(install_calls == 1 && dl_reg == 1 && fdo_dl.n == 1);
     assert(last_port_id == 0 && last_profile_id == 254);
     assert(last_hw.trtcm && !last_hw.color_aware && !last_hw.drop_yellow);
     assert(last_hw.pkt_mode && last_hw.no_pmr && last_hw.next_nia == 0x26U);
     assert(last_hw.cir_bps == 740000 && last_hw.pir_bps == 1060000);
     assert(last_hw.cbs_bytes == 32 && last_hw.pbs_bytes == 64);
-    assert(fdo_sec_plcr.dl_policer.id == 2);
-    assert(fdo_sec_plcr.dl_policer.init_rate == 1060000 && fdo_sec_plcr.dl_policer.init_burst == 64);
+    assert(fdo_dl.policers[0].id == 2);
+    assert(fdo_dl.policers[0].init_rate == 1060000 && fdo_dl.policers[0].init_burst == 64);
     assert(fdo_hw_sec_plcr_get(&pp) && pp == 254);
 
     /* 2. Boundary checks reject invalid rates/bursts without touching HW. */
@@ -4494,19 +4504,26 @@ int main(void) {{
     assert(fdo_hw_sec_plcr_get_stats(&g, &y, &r, &drops) == 0);
     assert(g == 500 && y == 20 && r == 15 && drops == 15);
     sim_r = 25; /* +10 before rate change resets HW counter to 0 */
-    assert(fdo_devlink_policer_set(fdo_sec_plcr.devlink, &fdo_sec_plcr.dl_policer, 50000, 16, &ea) == 0);
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &fdo_dl.policers[0], 50000, 16, &ea) == 0);
     assert(install_calls == 2 && last_hw.cir_bps == 50000 && last_hw.pir_bps == 50000);
     assert(last_hw.cbs_bytes == 16 && last_hw.pbs_bytes == 16);
     sim_r = 4;
     drops = 0;
-    assert(fdo_devlink_policer_counter_get(fdo_sec_plcr.devlink, &fdo_sec_plcr.dl_policer, &drops) == 0);
+    assert(fdo_devlink_policer_counter_get(fdo_dl.devlink, &fdo_dl.policers[0], &drops) == 0);
     assert(drops == 29);
 
     /* Wrong policer id or out-of-range devlink params refused. */
-    struct devlink_trap_policer bad_p = {{ .id = 1 }};
-    assert(fdo_devlink_policer_set(fdo_sec_plcr.devlink, &bad_p, 1000, 16, &ea) == -EINVAL);
-    assert(fdo_devlink_policer_set(fdo_sec_plcr.devlink, &fdo_sec_plcr.dl_policer, 0, 16, &ea) == -EINVAL);
-    assert(fdo_devlink_policer_set(fdo_sec_plcr.devlink, &fdo_sec_plcr.dl_policer, 1000, 2049, &ea) == -EINVAL);
+    struct devlink_trap_policer bad_p = {{ .id = 9 }};
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &bad_p, 1000, 16, &ea) == -EINVAL);
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &fdo_dl.policers[0], 0, 16, &ea) == -EINVAL);
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &fdo_dl.policers[0], 1000, 2049, &ea) == -EINVAL);
+
+    /* The punt policer's id reaches its own meter. */
+    struct devlink_trap_policer punt_p = {{ .id = FDO_PUNT_PLCR_ID }};
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &punt_p, 1000, 16, &ea) == 0 && punt_sets == 1);
+    assert(fdo_devlink_policer_set(fdo_dl.devlink, &punt_p, 0, 16, &ea) == -EINVAL && punt_sets == 1);
+    assert(fdo_devlink_policer_counter_get(fdo_dl.devlink, &punt_p, &drops) == 0 && drops == 77);
+    assert(install_calls == 2);
 
     /* 4. Runtime sec_rate toggle flushes outbound flows only on state change. */
     struct kernel_param kp = {{ .arg = &fdo_sec_rate_enable }};
@@ -4515,6 +4532,7 @@ int main(void) {{
     assert(fdo_sec_rate_enable_set("1", &kp) == 0 && fdo_hw_sec_plcr_get(&pp) && pp == 254 && flush_out_calls == 2);
 
     /* 5. Clean teardown. */
+    fdo_hw_devlink_exit();
     fdo_hw_sec_plcr_exit();
     assert(destroy_calls == 1 && dl_unreg == 1 && !fdo_hw_sec_plcr_get(&pp));
     assert(!fdo_sec_plcr_lock.held);

@@ -2,9 +2,8 @@
 /*
  * FDO multicast intake (W3-5 / G6, specs/w3-5-multicast-replicate-spec.md).
  *
- * Default off: with fdo.mc_offload=0 (the default) nothing here registers
- * and fdo.ko behaves exactly as before. With mc_offload=1 at load time the
- * module follows, in init_net:
+ * With fdo.mc_offload=0 nothing here registers. With mc_offload=1 at load time
+ * (the default) the module follows, in init_net:
  *   - routed IPv4/IPv6 multicast: ipmr/ip6mr vifs and MFC entries of the
  *     default mroute table through the FIB notifier chain;
  *   - bridged multicast: switchdev PORT_MDB (member port) and HOST_MDB
@@ -27,14 +26,16 @@
  * a second and on every table change: a shrinking member set swaps the
  * chain (one SYNC); growth, a local (host) member on the ingress, a lost
  * admission or a vanished group deletes the root and the stream relearns
- * in software. Bridged groups stay software: switchdev objects are never
- * claimed and MFC entries are never flagged as offloaded (no counter feed).
+ * in software. Hardware hits are added to the MFC entry's counters, which PIM
+ * daemons read to keep a stream alive. Switchdev objects are never claimed;
+ * bridged groups have their own roots (fdo_bridge_mc.c).
  */
 #include <linux/fsl/dpaa_flow_offload.h>
 #include <linux/fsl/fman_pcd.h>
 #include <linux/fsl/fman_pcd_mc.h>
 #include <linux/hashtable.h>
 #include <linux/if_bridge.h>
+#include <linux/if_vlan.h>
 #include <linux/igmp.h>
 #include <linux/in6.h>
 #include <linux/inetdevice.h>
@@ -65,10 +66,15 @@
 #include "fdo_internal.h"
 #include "fdo_mc.h"
 
-static bool fdo_mc_offload;
+static bool fdo_mc_offload = true;
 module_param_named(mc_offload, fdo_mc_offload, bool, 0444);
 MODULE_PARM_DESC(mc_offload,
-		 "W3-5 routed multicast replication offload (FE-VM REPLICATE_PKT); bridged groups are tracked only; default off");
+		 "W3-5 routed and bridged multicast replication offload (FE-VM REPLICATE_PKT); default on");
+
+bool fdo_mc_enabled(void)
+{
+	return fdo_mc_offload;
+}
 
 struct fdo_mc_vifs {
 	s32 ifindex[FDO_MC_MAX_VIFS];
@@ -80,6 +86,43 @@ static DEFINE_SPINLOCK(fdo_mc_lock);
 static struct fdo_mc_table *fdo_mc_tbl;
 static struct fdo_mc_vifs fdo_mc_vif[2];	/* [0] ipmr, [1] ip6mr */
 static u32 fdo_mc_events;
+
+/*
+ * The MFC entry behind each routed group, held: PIM daemons expire a stream
+ * whose entry counts no packets, so the hardware hits are added to it. Under
+ * fdo_mc_lock.
+ */
+static struct mr_mfc *fdo_mc_mfc[FDO_MC_MAX_GROUPS];
+
+static void fdo_mc_mfc_drop(unsigned int i)
+{
+	if (fdo_mc_mfc[i])
+		mr_cache_put(fdo_mc_mfc[i]);
+	fdo_mc_mfc[i] = NULL;
+}
+
+/* After any change of the table: release the entries of groups that are gone. */
+static void fdo_mc_mfc_sweep(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < FDO_MC_MAX_GROUPS; i++)
+		if (!fdo_mc_tbl || !fdo_mc_tbl->g[i].in_use ||
+		    fdo_mc_tbl->g[i].key.kind == FDO_MC_L2)
+			fdo_mc_mfc_drop(i);
+}
+
+static void fdo_mc_mfc_hold(const struct fdo_mc_key *k, struct mr_mfc *c)
+{
+	int i = fdo_mc_find(fdo_mc_tbl, k);
+
+	if (i < 0 || fdo_mc_mfc[i] == c)
+		return;
+	fdo_mc_mfc_drop(i);
+	/* The registration dump walks the entries under RCU only. */
+	if (refcount_inc_not_zero(&c->mfc_un.res.refcount))
+		fdo_mc_mfc[i] = c;
+}
 static bool fdo_mc_nd_on, fdo_mc_sd_on, fdo_mc_fib_on, fdo_mc_nf_on;
 
 /*
@@ -89,6 +132,7 @@ static bool fdo_mc_nd_on, fdo_mc_sd_on, fdo_mc_fib_on, fdo_mc_nf_on;
  */
 #define FDO_MC_MAX_ROOTS	256
 #define FDO_MC_RETRY		(10 * HZ)
+#define FDO_MC_HOLD		(5 * HZ)
 
 enum fdo_mc_rstate {
 	FDO_MC_RS_FREE,
@@ -98,10 +142,18 @@ enum fdo_mc_rstate {
 	FDO_MC_RS_UNSETTLED,	/* delete failed: the key is still ours */
 };
 
+/* What admission resolves a root to; compared as a whole, so zeroed first. */
+struct fdo_mc_lowered {
+	s32 iif;		/* physical ingress */
+	u16 vid;		/* ingress VID, 0 untagged */
+	u8 port;		/* ingress hw port */
+	s32 oif[FDO_MC_MAX_LISTENERS];	/* physical egress per member */
+	struct fman_pcd_mc_member m[FDO_MC_MAX_LISTENERS];
+};
+
 struct fdo_mc_root {
 	struct hlist_node hnode;
 	u8 state;
-	u8 port;		/* ingress hw port (installed) */
 	u8 nseen;
 	u8 n;			/* installed members */
 	unsigned long when;
@@ -109,12 +161,14 @@ struct fdo_mc_root {
 	u8 l4[4];
 	u8 key[FDO_MC_ROOT_KEY_SIZE];
 	u64 token;
+	u64 pkts, bytes;	/* hardware hits already added to the MFC */
 	s32 seen[FDO_MC_MAX_LISTENERS];
 	s32 oif[FDO_MC_MAX_LISTENERS];
-	struct fman_pcd_mc_member m[FDO_MC_MAX_LISTENERS];
+	struct fdo_mc_lowered lw;
 };
 
 struct fdo_mc_hw {
+	unsigned long hold;	/* after a revocation: nothing is learnt before this */
 	struct fdo_mc_root r[FDO_MC_MAX_ROOTS];
 	DECLARE_HASHTABLE(h, 6);
 	u32 installs, updates, deletes, errors, unseen, full, ingress, host;
@@ -130,7 +184,7 @@ static DECLARE_DELAYED_WORK(fdo_mc_hw_work, fdo_mc_hw_work_fn);
 static void fdo_mc_hw_kick(unsigned long delay)
 {
 	if (fdo_mc_hw)
-		mod_delayed_work(fdo_ctrl_wq, &fdo_mc_hw_work, delay);
+		fdo_kick_delayed_work(fdo_ctrl_wq, &fdo_mc_hw_work, delay);
 }
 
 void fdo_mc_recheck(void)
@@ -150,6 +204,29 @@ static bool fdo_mc_dev_ok(struct net_device *dev)
 	u8 port;
 
 	return dev && !fdo_hw_dev_port(dev, &port);
+}
+
+/*
+ * The FDO port behind a routed vif: the port itself or one 802.1Q VLAN
+ * directly on it, whose link state follows the port. NULL if the record
+ * cannot express the vif. Caller holds rtnl or rcu_read_lock().
+ */
+static struct net_device *fdo_mc_phys(struct net_device *dev, u16 *vid)
+{
+	*vid = 0;
+	if (!dev)
+		return NULL;
+	if (is_vlan_dev(dev)) {
+		const struct vlan_dev_priv *v = vlan_dev_priv(dev);
+
+		if (v->vlan_proto != htons(ETH_P_8021Q) || !v->vlan_id ||
+		    (v->flags & (VLAN_FLAG_LOOSE_BINDING |
+				 VLAN_FLAG_BRIDGE_BINDING)))
+			return NULL;
+		*vid = v->vlan_id;
+		dev = v->real_dev;
+	}
+	return fdo_mc_dev_ok(dev) ? dev : NULL;
 }
 
 /* ip6mr keeps its default table under the main table's ID, ipmr does not. */
@@ -183,17 +260,19 @@ static void fdo_mc_vif_event(u8 kind, unsigned long event,
 	unsigned short bad = kind == FDO_MC_IP4 ? VIFF_TUNNEL | VIFF_REGISTER :
 						  MIFF_REGISTER;
 	unsigned int i = vi->vif_index;
+	u16 vid;
 
 	if (!fdo_mc_dflt_table(kind, vi->tb_id) || i >= FDO_MC_MAX_VIFS)
 		return;
 	if (v->ifindex[i])
 		fdo_mc_port_remove(fdo_mc_tbl, v->ifindex[i], FDO_MC_KIND_BIT(kind));
+	fdo_mc_mfc_sweep();
 	v->ifindex[i] = 0;
 	v->ok[i] = 0;
 	if (event != FIB_EVENT_VIF_ADD || !vi->dev)
 		return;
 	v->ifindex[i] = vi->dev->ifindex;
-	v->ok[i] = !(vi->vif_flags & bad) && fdo_mc_dev_ok(vi->dev);
+	v->ok[i] = !(vi->vif_flags & bad) && fdo_mc_phys(vi->dev, &vid);
 }
 
 static void fdo_mc_mfc_event(u8 kind, unsigned long event,
@@ -201,7 +280,7 @@ static void fdo_mc_mfc_event(u8 kind, unsigned long event,
 {
 	struct fdo_mc_listener l[FDO_MC_MAX_LISTENERS];
 	struct fdo_mc_vifs *v = fdo_mc_vifs_of(kind);
-	const struct mr_mfc *c = mi->mfc;
+	struct mr_mfc *c = mi->mfc;
 	struct fdo_mc_key k = { .kind = kind };
 	unsigned int gflags = 0, n, i;
 	enum fdo_mc_reason r;
@@ -225,12 +304,13 @@ static void fdo_mc_mfc_event(u8 kind, unsigned long event,
 		memcpy(k.grp, &mc->mf6c_mcastgrp, sizeof(mc->mf6c_mcastgrp));
 		k.any_src = ipv6_addr_any(&mc->mf6c_origin);
 	}
-	r = fdo_mc_mfc_lower(v->ifindex, v->ok, c->mfc_parent,
+	r = fdo_mc_mfc_lower(v->ifindex, v->ok, c->mfc_parent, k.any_src,
 			     c->mfc_un.res.ttls, c->mfc_un.res.minvif,
 			     c->mfc_un.res.maxvif, l, &n, &k.iif);
 	if (event == FIB_EVENT_ENTRY_DEL) {
 		if (k.iif || !k.any_src)
 			fdo_mc_del(fdo_mc_tbl, &k, NULL);
+		fdo_mc_mfc_sweep();
 		return;
 	}
 	/* ipmr changed the parent in place: the old ingress is not reported. */
@@ -242,6 +322,7 @@ static void fdo_mc_mfc_event(u8 kind, unsigned long event,
 			fdo_mc_refuse(fdo_mc_tbl, &k, r, NULL);
 		else
 			fdo_mc_tbl->refused[r]++;
+		fdo_mc_mfc_sweep();
 		return;
 	}
 	rcu_read_lock();
@@ -257,6 +338,8 @@ static void fdo_mc_mfc_event(u8 kind, unsigned long event,
 	 * per root against the ingress membership list instead.
 	 */
 	fdo_mc_set_mtu(fdo_mc_tbl, &k, l, n, gflags, iif_mtu, NULL);
+	fdo_mc_mfc_sweep();
+	fdo_mc_mfc_hold(&k, c);
 }
 
 static int fdo_mc_fib_event(struct notifier_block *nb, unsigned long event,
@@ -298,6 +381,7 @@ static void fdo_mc_fib_flush(struct notifier_block *nb)
 	spin_lock_bh(&fdo_mc_lock);
 	fdo_mc_flush(fdo_mc_tbl, FDO_MC_KIND_BIT(FDO_MC_IP4) |
 				 FDO_MC_KIND_BIT(FDO_MC_IP6));
+	fdo_mc_mfc_sweep();
 	memset(fdo_mc_vif, 0, sizeof(fdo_mc_vif));
 	fdo_mc_hw_kick(0);
 	spin_unlock_bh(&fdo_mc_lock);
@@ -379,6 +463,7 @@ static int fdo_mc_nd_event(struct notifier_block *nb, unsigned long event,
 		break;
 	case NETDEV_UNREGISTER:
 		fdo_mc_port_remove(fdo_mc_tbl, dev->ifindex, FDO_MC_KINDS_ALL);
+		fdo_mc_mfc_sweep();
 		for (f = 0; f < ARRAY_SIZE(fdo_mc_vif); f++)
 			for (i = 0; i < FDO_MC_MAX_VIFS; i++)
 				if (fdo_mc_vif[f].ifindex[i] == dev->ifindex) {
@@ -452,7 +537,8 @@ static void fdo_mc_learn(const struct fdo_mc_key *k, const u8 *l4, s32 oif)
 	if (fdo_flow_policy_admission_fenced())
 		return;
 	spin_lock_bh(&fdo_mc_lock);
-	if (!fdo_mc_hw || !fdo_mc_tbl)
+	if (!fdo_mc_hw || !fdo_mc_tbl ||
+	    (fdo_mc_hw->hold && time_before(jiffies, fdo_mc_hw->hold)))
 		goto out;
 	r = fdo_mc_root_find(k, l4);
 	if (r) {
@@ -565,8 +651,7 @@ static const struct nf_hook_ops fdo_mc_nf_ops[] = {
 };
 
 /* The router itself listens on the ingress: ipmr would deliver a copy. */
-static bool fdo_mc_host_member(struct net_device *dev,
-			       const struct fdo_mc_key *k)
+bool fdo_mc_host_member(struct net_device *dev, const struct fdo_mc_key *k)
 {
 	bool hit = false;
 
@@ -595,31 +680,76 @@ static bool fdo_mc_host_member(struct net_device *dev,
 }
 
 /*
- * Admission under rtnl: no outbound or forward XFRM policy, a physical FDO
- * ingress with the family armed, TTL punt active (the FE forwards an expiring
- * packet), no L2 role and no G4 UDP class (F-323), no local member, and per member a
- * physical FDO egress whose MTU covers the ingress, a resolvable no-confirm
- * TX FQ and no software egress qdisc. Fills @port and @m; 0 or a reason.
+ * The stack would not route what arrives on @in by the default table, or
+ * would read the frame differently: a master (VRF, bond, bridge), a receive
+ * handler, a second tag terminated above an ingress VLAN (the key carries
+ * the outer VID only), or an ingress QoS map that sets the egress priority.
+ */
+static bool fdo_mc_ingress_held(struct net_device *in, struct net_device *phys,
+				u16 vid)
+{
+	struct net_device *upper;
+	struct list_head *iter;
+	bool held;
+
+	rcu_read_lock();
+	held = netdev_master_upper_dev_get_rcu(in) ||
+	       netdev_master_upper_dev_get_rcu(phys) ||
+	       rcu_access_pointer(in->rx_handler) ||
+	       rcu_access_pointer(phys->rx_handler) ||
+	       (vid && vlan_dev_priv(in)->nr_ingress_mappings);
+	if (vid)
+		netdev_for_each_upper_dev_rcu(in, upper, iter)
+			held |= is_vlan_dev(upper);
+	rcu_read_unlock();
+	return held;
+}
+
+/* Forwarded multicast leaves with priority 0: only that map entry applies. */
+static u16 fdo_mc_member_tci(struct net_device *out, u16 vid)
+{
+	u16 tci;
+
+	if (!vid)
+		return 0;
+	rcu_read_lock();
+	tci = vid | vlan_dev_get_egress_qos_mask(out, 0);
+	rcu_read_unlock();
+	return tci;
+}
+
+/*
+ * Admission under rtnl: no outbound or forward XFRM policy, an FDO ingress
+ * (a port or an 802.1Q VLAN on it) with the family armed, TTL punt active (the
+ * FE forwards an expiring packet), no L2 role and no G4 UDP class (F-323), no
+ * local member on any interface of the stream, and per member an FDO egress of the same kind whose MTU covers
+ * what the ingress port admits, a resolvable no-confirm TX FQ and no software
+ * egress qdisc. Fills @lw; 0 or a reason.
  */
 static int fdo_mc_admit(const struct fdo_mc_root *r,
 			const struct fdo_mc_node *c, unsigned int n,
-			u8 *port, struct fman_pcd_mc_member *m)
+			struct fdo_mc_lowered *lw)
 {
 	u8 fam = r->stream.kind == FDO_MC_IP4 ? FDO_FAM_V4 : FDO_FAM_V6;
 	u16 eth = r->stream.kind == FDO_MC_IP4 ? ETH_P_IP : ETH_P_IPV6;
-	struct net_device *in, *out;
-	unsigned int i;
+	struct net_device *in, *iphys, *out, *ophys;
+	unsigned int i, mtu;
 	u8 oport;
 	u32 fqid;
+	u16 vid;
 
 	ASSERT_RTNL();
+	memset(lw, 0, sizeof(*lw));
 	if (!fdo_mc_xfrm_allows())
 		return FDO_MC_R_XFRM;
 	in = __dev_get_by_index(&init_net, r->stream.iif);
-	if (!in || fdo_hw_dev_port(in, port) ||
-	    !(fdo_hw_port_family_mask(*port) & fam) ||
-	    fdo_hw_port_is_l2(*port) || fdo_hw_get_udp_class(*port) ||
-	    !fdo_hw_port_ttl_punt(*port)) {
+	iphys = fdo_mc_phys(in, &lw->vid);
+	if (!iphys || fdo_hw_dev_port(iphys, &lw->port) ||
+	    !(fdo_hw_port_family_mask(lw->port) & fam) ||
+	    fdo_hw_port_is_l2(lw->port) || fdo_hw_get_udp_class(lw->port) ||
+	    !fdo_hw_port_ttl_punt(lw->port) ||
+	    (lw->vid && !fdo_hw_vlan_offload_armed()) ||
+	    fdo_mc_ingress_held(in, iphys, lw->vid)) {
 		fdo_mc_hw->ingress++;
 		return FDO_MC_R_IIF;
 	}
@@ -627,29 +757,86 @@ static int fdo_mc_admit(const struct fdo_mc_root *r,
 		fdo_mc_hw->host++;
 		return FDO_MC_R_HOST;
 	}
+	lw->iif = iphys->ifindex;
+	mtu = max(in->mtu, iphys->mtu);
 	for (i = 0; i < n; i++) {
+		struct fman_pcd_mc_member *m = &lw->m[i];
+
 		out = __dev_get_by_index(&init_net, c[i].oif);
-		if (!out || fdo_hw_dev_port(out, &oport) ||
+		ophys = fdo_mc_phys(out, &vid);
+		if (!ophys || fdo_hw_dev_port(ophys, &oport) ||
 		    fdo_hw_port_is_l2(oport) ||
+		    (vid && !(fdo_hw_vlan_offload_armed() &&
+			      fdo_vlan_push_only_enabled())) ||
 		    fdo_hw_dev_has_soft_qdisc(out->ifindex) ||
-		    dpaa_ceetm_dscp_map_active(out) ||
-		    fdo_hw_oif_fqid_cached(out->ifindex, &fqid) || !fqid)
+		    fdo_hw_dev_has_soft_qdisc(ophys->ifindex) ||
+		    dpaa_ceetm_dscp_map_active(ophys) ||
+		    fdo_hw_oif_fqid_cached(ophys->ifindex, &fqid) || !fqid)
 			return FDO_MC_R_OIF;
-		if (out->mtu < in->mtu)
+		/* ip_mc_output() and ip6_finish_output() loop a copy back. */
+		if (fdo_mc_host_member(out, &r->stream)) {
+			fdo_mc_hw->host++;
+			return FDO_MC_R_HOST;
+		}
+		if (out->mtu < mtu)
 			return FDO_MC_R_MTU;
-		m[i].tx_fqid = fqid;
-		m[i].eth_type = eth;
-		memcpy(m[i].dst, c[i].dmac, ETH_ALEN);
-		memcpy(m[i].src, out->dev_addr, ETH_ALEN);
+		lw->oif[i] = ophys->ifindex;
+		m->tx_fqid = fqid;
+		m->eth_type = eth;
+		m->vlan_tci = fdo_mc_member_tci(out, vid);
+		memcpy(m->dst, c[i].dmac, ETH_ALEN);
+		memcpy(m->src, out->dev_addr, ETH_ALEN);
 	}
 	return 0;
+}
+
+/*
+ * Add the root's hits since the last call to its MFC entry, as ipmr and ip6mr
+ * count a packet: L3 bytes, and the time of the last one. Caller holds
+ * fdo_mc_hw_mutex.
+ */
+static void fdo_mc_root_count(struct fdo_mc_root *r)
+{
+	struct fman *fm = fdo_hw_get_fman();
+	u64 pkts, bytes, dp, db, l2;
+	struct mr_mfc *c;
+	int idx;
+
+	if (!fm || fman_pcd_fe_flow_get_stats_identified(fm, r->lw.port, r->key,
+							 FDO_MC_ROOT_KEY_SIZE,
+							 FMAN_PCD_FE_OWNER_MC,
+							 r->token, &pkts, &bytes,
+							 NULL))
+		return;
+	/* The two words are read while the hardware writes them. */
+	if (pkts <= r->pkts || bytes < r->bytes)
+		return;
+	dp = pkts - r->pkts;
+	db = bytes - r->bytes;
+	r->pkts = pkts;
+	r->bytes = bytes;
+	l2 = dp * (ETH_HLEN + (r->lw.vid ? VLAN_HLEN : 0));
+	db = db > l2 ? db - l2 : 0;
+
+	spin_lock_bh(&fdo_mc_lock);
+	idx = fdo_mc_tbl ? fdo_mc_stream_group(fdo_mc_tbl, &r->stream) : -1;
+	c = idx >= 0 ? fdo_mc_mfc[idx] : NULL;
+	if (c) {
+		atomic_long_add(dp, &c->mfc_un.res.pkt);
+		atomic_long_add(db, &c->mfc_un.res.bytes);
+		WRITE_ONCE(c->mfc_un.res.lastuse, jiffies);
+	}
+	spin_unlock_bh(&fdo_mc_lock);
 }
 
 /* Caller holds fdo_mc_hw_mutex. -ENOENT (drained by a disarm) is settled. */
 static int fdo_mc_root_delete(struct fdo_mc_root *r)
 {
 	struct fman *fm = fdo_hw_get_fman();
-	int rc = fm ? fman_pcd_fe_flow_del_identified(fm, r->port, r->key,
+	int rc;
+
+	fdo_mc_root_count(r);
+	rc = fm ? fman_pcd_fe_flow_del_identified(fm, r->lw.port, r->key,
 						       FDO_MC_ROOT_KEY_SIZE,
 						       FMAN_PCD_FE_OWNER_MC,
 						       r->token) : -ENODEV;
@@ -693,14 +880,14 @@ static bool fdo_mc_oif_in(s32 oif, const s32 *set, unsigned int n)
 /* One root against the current group table. Caller holds rtnl + mutex. */
 static void fdo_mc_root_reconcile(struct fdo_mc_root *r)
 {
-	struct fman_pcd_mc_member m[FDO_MC_MAX_LISTENERS] = {};
+	struct fdo_mc_lowered lw;
 	struct fdo_mc_node c[FDO_MC_CHAIN_MAX];
 	s32 seen[FDO_MC_MAX_LISTENERS];
 	struct fman *fm = fdo_hw_get_fman();
 	unsigned int i, nseen;
 	int n = 0, idx, rc;
 	bool subset = true;
-	u8 state, port;
+	u8 state;
 
 	if (READ_ONCE(r->state) == FDO_MC_RS_FREE)
 		return;
@@ -734,12 +921,12 @@ static void fdo_mc_root_reconcile(struct fdo_mc_root *r)
 				fdo_mc_root_fail(r, 0);
 				return;
 			}
-		rc = fdo_mc_admit(r, c, n, &port, m);
+		rc = fdo_mc_admit(r, c, n, &lw);
 		if (rc) {
 			fdo_mc_root_fail(r, rc);
 			return;
 		}
-		if (!fdo_mc_root_key(&r->stream, r->l4, r->key) || !fm) {
+		if (!fdo_mc_root_key(&r->stream, r->l4, lw.vid, r->key) || !fm) {
 			fdo_mc_root_fail(r, 0);
 			return;
 		}
@@ -752,8 +939,8 @@ static void fdo_mc_root_reconcile(struct fdo_mc_root *r)
 			return;
 		}
 		r->token = fman_pcd_fe_alloc_token();
-		rc = fman_pcd_fe_mc_root_add(fm, port, r->key,
-					     FDO_MC_ROOT_KEY_SIZE, m, n,
+		rc = fman_pcd_fe_mc_root_add(fm, lw.port, 0, r->key,
+					     FDO_MC_ROOT_KEY_SIZE, lw.m, n,
 					     r->token);
 		if (rc) {
 			module_put(THIS_MODULE);
@@ -763,35 +950,39 @@ static void fdo_mc_root_reconcile(struct fdo_mc_root *r)
 		}
 		spin_lock_bh(&fdo_mc_lock);
 		r->state = FDO_MC_RS_INSTALLED;
-		r->port = port;
 		r->n = n;
 		for (i = 0; i < n; i++)
 			r->oif[i] = c[i].oif;
-		memcpy(r->m, m, sizeof(m));
+		r->lw = lw;
+		r->pkts = 0;
+		r->bytes = 0;
 		fdo_mc_hw->installs++;
 		spin_unlock_bh(&fdo_mc_lock);
 		return;
 	case FDO_MC_RS_INSTALLED:
+		fdo_mc_root_count(r);
 		break;
 	default:
 		return;
 	}
 
-	if (!n || fdo_mc_admit(r, c, n, &port, m) || port != r->port) {
+	if (!n || fdo_mc_admit(r, c, n, &lw) || lw.port != r->lw.port ||
+	    lw.vid != r->lw.vid) {
 		fdo_mc_root_delete(r);
 		return;
 	}
 	for (i = 0; i < n; i++)
 		subset &= fdo_mc_oif_in(c[i].oif, r->oif, r->n);
-	if (n == r->n && subset && !memcmp(m, r->m, sizeof(m)))
+	if (n == r->n && subset && !memcmp(lw.m, r->lw.m, sizeof(lw.m)))
 		return;
 	/* A new egress was never seen accepted: relearn in software. */
 	if (!subset || !fm) {
 		fdo_mc_root_delete(r);
 		return;
 	}
-	rc = fman_pcd_fe_mc_root_update(fm, r->port, r->key,
-					FDO_MC_ROOT_KEY_SIZE, m, n, r->token);
+	rc = fman_pcd_fe_mc_root_update(fm, r->lw.port, r->key,
+					FDO_MC_ROOT_KEY_SIZE, lw.m, n,
+					r->token);
 	if (rc) {
 		fdo_mc_hw->errors++;
 		fdo_mc_root_delete(r);
@@ -801,7 +992,7 @@ static void fdo_mc_root_reconcile(struct fdo_mc_root *r)
 	r->n = n;
 	for (i = 0; i < n; i++)
 		r->oif[i] = c[i].oif;
-	memcpy(r->m, m, sizeof(m));
+	r->lw = lw;
 	fdo_mc_hw->updates++;
 	spin_unlock_bh(&fdo_mc_lock);
 }
@@ -832,9 +1023,9 @@ static void fdo_mc_hw_work_fn(struct work_struct *w)
 
 /*
  * Withdraw every root on ingress @hw_port_id (0xff: none) or touching
- * @ifindex as ingress or member (<= 0: none), under rtnl, before a port
- * disarm, a CEETM change or an unregister. A failed delete stays listed
- * and vetoes the caller, like the bridge owners.
+ * @ifindex as ingress or member, itself or under a VLAN (<= 0: none), under
+ * rtnl, before a port disarm, a CEETM change or an unregister. A failed
+ * delete stays listed and vetoes the caller, like the bridge owners.
  */
 int fdo_mc_dev_quiesce(u8 hw_port_id, int ifindex)
 {
@@ -849,14 +1040,44 @@ int fdo_mc_dev_quiesce(u8 hw_port_id, int ifindex)
 		if (r->state != FDO_MC_RS_INSTALLED &&
 		    r->state != FDO_MC_RS_UNSETTLED)
 			continue;
-		if (!((hw_port_id != 0xff && r->port == hw_port_id) ||
+		if (!((hw_port_id != 0xff && r->lw.port == hw_port_id) ||
 		      (ifindex > 0 && (r->stream.iif == ifindex ||
-				       fdo_mc_oif_in(ifindex, r->oif, r->n)))))
+				       r->lw.iif == ifindex ||
+				       fdo_mc_oif_in(ifindex, r->oif, r->n) ||
+				       fdo_mc_oif_in(ifindex, r->lw.oif, r->n)))))
 			continue;
 		if (fdo_mc_root_delete(r))
 			rc = -EBUSY;
 	}
 	mutex_unlock(&fdo_mc_hw_mutex);
+	return rc;
+}
+
+/* vlan_offload=0: withdraw every root that strips or inserts a tag. */
+int fdo_mc_vlan_flush(void)
+{
+	struct fdo_mc_root *r;
+	unsigned int i, j;
+	int rc = 0;
+	bool tag;
+
+	if (!READ_ONCE(fdo_mc_hw))
+		return 0;
+	rtnl_lock();
+	mutex_lock(&fdo_mc_hw_mutex);
+	for (i = 0; fdo_mc_hw && i < FDO_MC_MAX_ROOTS; i++) {
+		r = &fdo_mc_hw->r[i];
+		if (r->state != FDO_MC_RS_INSTALLED &&
+		    r->state != FDO_MC_RS_UNSETTLED)
+			continue;
+		tag = r->lw.vid;
+		for (j = 0; j < r->n; j++)
+			tag |= r->lw.m[j].vlan_tci != 0;
+		if (tag && fdo_mc_root_delete(r))
+			rc = -EBUSY;
+	}
+	mutex_unlock(&fdo_mc_hw_mutex);
+	rtnl_unlock();
 	return rc;
 }
 
@@ -866,6 +1087,9 @@ int fdo_mc_dev_quiesce(u8 hw_port_id, int ifindex)
  * for the netfilter hooks in flight; the mutex orders this against an install
  * that read the fence before it closed. A failed delete stays UNSETTLED, is
  * retried by the worker, and keeps the revocation unresolved.
+ *
+ * A packet parked in NFQUEUE under the old policy can still come out after the
+ * fence opens, so nothing is learnt for another FDO_MC_HOLD.
  */
 int fdo_mc_policy_revoke(void)
 {
@@ -873,10 +1097,13 @@ int fdo_mc_policy_revoke(void)
 	unsigned int i;
 	int rc = 0;
 
+	rc = fdo_bridge_mc_revoke();
 	if (!READ_ONCE(fdo_mc_hw))
-		return 0;
+		return rc;
 	rtnl_lock();
 	mutex_lock(&fdo_mc_hw_mutex);
+	if (fdo_mc_hw)
+		WRITE_ONCE(fdo_mc_hw->hold, (jiffies + FDO_MC_HOLD) | 1);
 	for (i = 0; fdo_mc_hw && i < FDO_MC_MAX_ROOTS; i++) {
 		r = &fdo_mc_hw->r[i];
 		if (r->state == FDO_MC_RS_INSTALLED ||
@@ -931,6 +1158,7 @@ static int fdo_mc_stats_get(char *buf, const struct kernel_param *kp)
 		len += scnprintf(buf + len, PAGE_SIZE - len, "refused_%s=%u\n",
 				 fdo_mc_reason_name(i), fdo_mc_tbl->refused[i]);
 	spin_unlock_bh(&fdo_mc_lock);
+	len += fdo_bridge_mc_stats(buf + len, PAGE_SIZE - len);
 	return len;
 }
 
@@ -979,7 +1207,7 @@ static void fdo_mc_hw_exit(void)
 		     hw->r[i].state == FDO_MC_RS_UNSETTLED) &&
 		    fdo_mc_root_delete(&hw->r[i]))
 			fdo_pr_warn("mc_offload: root on port %u not deleted at exit\n",
-				    hw->r[i].port);
+				    hw->r[i].lw.port);
 	spin_lock_bh(&fdo_mc_lock);
 	WRITE_ONCE(fdo_mc_hw, NULL);
 	spin_unlock_bh(&fdo_mc_lock);
@@ -1007,6 +1235,7 @@ void fdo_mc_exit(void)
 	synchronize_rcu();
 	spin_lock_bh(&fdo_mc_lock);
 	WRITE_ONCE(fdo_mc_tbl, NULL);
+	fdo_mc_mfc_sweep();
 	spin_unlock_bh(&fdo_mc_lock);
 	vfree(t);
 }
@@ -1054,7 +1283,7 @@ int fdo_mc_init(void)
 			goto err;
 		fdo_mc_nf_on = true;
 	}
-	fdo_pr_info("mc_offload: on (max %u groups x %u members, %u hardware roots, routed only)\n",
+	fdo_pr_info("mc_offload: on (max %u groups x %u members, %u routed hardware roots)\n",
 		    FDO_MC_MAX_GROUPS, FDO_MC_MAX_LISTENERS,
 		    hw ? FDO_MC_MAX_ROOTS : 0);
 	return 0;

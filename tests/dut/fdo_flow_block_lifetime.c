@@ -279,6 +279,22 @@ static void flow_indr_dev_unregister(indr_cb_t cb, void *priv,
 	}
 }
 
+/* fdo_fib_nb_try() sits in the registration range: give it a notifier. */
+#define READ_ONCE(x) (x)
+#define smp_store_release(p, v) (*(p) = (v))
+#define pr_warn_ratelimited(...) ((void)0)
+#define spin_lock_bh(l) spin_lock(l)
+#define spin_unlock_bh(l) spin_unlock(l)
+struct notifier_block { int unused; };
+static struct notifier_block fdo_fib_nb;
+static int init_net, fdo_fibchg_lock;
+static bool fdo_fib_nb_ok, fdo_fib_live;
+static int register_fib_notifier(int *net, struct notifier_block *nb, void *cb, void *extack)
+{
+	(void)net; (void)nb; (void)cb; (void)extack;
+	return 0;
+}
+static void fdo_fib_nb_try(void) __attribute__((unused));
 #include "fdo_flow_block_body.h"
 
 /* UNBIND must withdraw this block's flows after REPLACE is gated off. */
@@ -352,7 +368,7 @@ static void assert_empty(void)
 #define __init
 #define __exit
 enum {
-	HW, STATS, FLOW, NEIGH, BRIDGE, OP, CAAM, OFFLOAD, DEBUGFS, GENL,
+	HW, STATS, FLOW, OFFLOAD, NEIGH, BRIDGE, OP, CAAM, DEBUGFS, GENL,
 	REGISTER,
 };
 static int fail_init = -1, init_calls[12], exit_calls[12];
@@ -391,6 +407,10 @@ static void fdo_align_stop(void) { align_running = false; }
 /* W3-5 multicast (default off): fdo_mc_init() never fails the load. */
 static int fdo_mc_init(void) { return 0; }
 static void fdo_mc_exit(void) {}
+/* SYN hook (fdo_mss.c): registered last, gone on every exit. */
+static bool mss_live;
+static void fdo_mss_init(void) { assert(!mss_live); mss_live = true; }
+static void fdo_mss_exit(void) { mss_live = false; }
 static void fdo_natpt_exit(void) {}
 /* fdo_ctrl_wq (63f84dd2) then fdo_walk_wq (A448): allocated first in fdo_init(),
  * destroyed on every unwind and in fdo_exit() */
@@ -538,7 +558,7 @@ int main(int argc, char **argv)
 			memset(init_calls, 0, sizeof(init_calls));
 			memset(exit_calls, 0, sizeof(exit_calls));
 			fail_init = failure;
-			assert(fdo_init() == -EIO && !hw_ready && !align_running);
+			assert(fdo_init() == -EIO && !hw_ready && !align_running && !mss_live);
 			assert(!live_wqs && !fdo_ctrl_wq && !fdo_walk_wq);
 			/* No callback registration before all fallible setup passes. */
 			assert(init_calls[REGISTER] == (failure == REGISTER));
@@ -558,11 +578,11 @@ int main(int argc, char **argv)
 		for (int i = 0; i <= REGISTER; i++)
 			assert(!init_calls[i]);
 		fail_wq_at = -1;
-		assert(!fdo_init() && hw_ready && align_running);
+		assert(!fdo_init() && hw_ready && align_running && mss_live);
 		assert(live_wqs == 2 && fdo_ctrl_wq == &the_wqs[0] && fdo_walk_wq == &the_wqs[1]);
 		assert(the_wqs[0].flags == (WQ_UNBOUND | WQ_HIGHPRI) && the_wqs[1].flags == WQ_UNBOUND);
 		fdo_exit();
-		assert(!hw_ready && !align_running && !live_wqs && !fdo_ctrl_wq && !fdo_walk_wq);
+		assert(!hw_ready && !align_running && !mss_live && !live_wqs && !fdo_ctrl_wq && !fdo_walk_wq);
 	} else {
 		abort();
 	}

@@ -279,15 +279,15 @@ def test_c_core_asan_ubsan(tmp_path):
     assert "fdo_mc_core: all checks passed" in out
 
 
-def test_mc_offload_default_off_and_never_claims_offload():
+def test_mc_offload_default_on_and_never_claims_offload():
     glue = MC_GLUE.read_text()
-    assert re.search(r"(?m)^static bool fdo_mc_offload;$", glue), "mc_offload must default to off"
+    assert re.search(r"(?m)^static bool fdo_mc_offload = true;$", glue)
     assert "module_param_named(mc_offload, fdo_mc_offload, bool, 0444);" in glue
     init = re.search(r"(?m)^int fdo_mc_init\(void\)\n\{[\s\S]*?\n\}", glue)
     assert init, "fdo_mc_init() not found"
     body = init.group(0)
     off = body.index("if (!fdo_mc_offload)")
-    assert off < body.index("register_"), "nothing may be registered while mc_offload is off"
+    assert off < body.index("register_"), "nothing may be registered with mc_offload=0"
     # Shadow intake only: never tell the bridge or ipmr the entry is offloaded.
     assert "handled" not in glue
     assert "MFC_OFFLOAD" not in glue
@@ -306,20 +306,22 @@ def _be(v: int, n: int) -> bytes:
     return v.to_bytes(n, "big")
 
 
-def member_record(fqid: int, eth_type: int, dst: bytes, src: bytes, nxt: int, ctx: int) -> bytes:
-    """Spec A3 member: 41 INSERT_L2_HDR, 01 ENQUEUE_PKT, next link at +2."""
+def member_record(fqid: int, eth_type: int, dst: bytes, src: bytes, nxt: int, ctx: int,
+                  tci: int = 0, stats_off: int = 0) -> bytes:
+    """Spec A3 member: [42 INSERT_VLAN_HDR,] 41 INSERT_L2_HDR, 01 ENQUEUE_PKT, next link at +2."""
     r = bytearray(REC_USED)
     r[0:2] = _be((8 >> 2) << 6 | (24 >> 2), 2)
     r[2:4] = _be((nxt >> 32) & 0xFFFF, 2)
     r[4:8] = _be(nxt & 0xFFFFFFFF, 4)
-    r[8:10] = bytes((0x41, 0x01))
-    r[24:28] = _be(0x4000000E, 4)
-    r[28:34] = dst
-    r[34:40] = src
-    r[40:42] = _be(eth_type, 2)
-    r[44:46] = b"\xff\xff"
-    r[48:52] = _be(fqid & 0xFFFFFF, 4)
-    r[60:68] = _be(ctx, 8)
+    opc, param = bytes((0x41, 0x01)), b""
+    if tci:
+        opc = b"\x42" + opc
+        param = _be(1 << 24 | stats_off & 0xFFFFFF, 4) + _be(tci, 2) + _be(eth_type, 2)
+        eth_type = 0x8100
+    param += _be(0x4000000E, 4) + dst + src + _be(eth_type, 2) + bytes(2)
+    param += b"\xff\xff" + bytes(2) + _be(fqid & 0xFFFFFF, 4) + bytes(8) + _be(ctx, 8)
+    r[8:8 + len(opc)] = opc
+    r[24:24 + len(param)] = param
     return bytes(r)
 
 
@@ -331,7 +333,8 @@ def root_record(key: bytes, eth_type: int, stats_off: int, first: int, ctx: int)
     r[8:58] = key
     r[60:65] = bytes((0x04, 0x11, 0x12, 0x21 if eth_type == 0x0800 else 0x29, OPC_REPLICATE_PKT))
     r[76:80] = _be(stats_off & 0xFFFFFF, 4)
-    r[84:88] = _be(stats_off & 0xFFFFFF, 4)  # STRIP_ALL_VLAN: vid 0, stats, VALIDATE
+    r[80:82] = key[46:48]  # STRIP_ALL_VLAN: ingress VID, stats, VALIDATE
+    r[84:88] = _be(stats_off & 0xFFFFFF, 4)
     r[96:104] = _be(first, 8)
     r[104:112] = _be(ctx, 8)
     return bytes(r)
@@ -354,11 +357,14 @@ def test_f355_record_encoders_match_byte_model(tmp_path):
     v4 = bytes.fromhex("01005e010203")
     v6 = bytes.fromhex("33335e010203")
     mac = bytes.fromhex("021122334455")
-    key = bytes(range(0xA0, 0xA0 + 50))
+    key = bytearray(range(0xA0, 0xA0 + 50))
+    key[46] = 0x01
     assert bytes.fromhex(got["member_next"]) == member_record(
         0x1000, 0x0800, v4, mac, 0x0000001234567800, 0x0000001234567540)
     assert bytes.fromhex(got["member_last"]) == member_record(
         0xABCDEF, 0x86DD, v6, mac, 0, 0x0000000087654340)
+    assert bytes.fromhex(got["member_vlan"]) == member_record(
+        0x1000, 0x0800, v4, mac, 0x0000001234567800, 0x0000001234567540, 0xA014, 0x7F012340)
     assert bytes.fromhex(got["root_v4"]) == root_record(
         key, 0x0800, 0x00123456, 0x0000004000000200, 0x0000004000000140)
     assert bytes.fromhex(got["root_v6"]) == root_record(
@@ -372,7 +378,7 @@ def test_hw_stage_is_gated_and_owner_scoped():
     assert "fman_pcd_fe_mc_root_add(" in glue and "fman_pcd_fe_mc_root_update(" in glue
     assert "FMAN_PCD_FE_OWNER_MC" in glue
     hw = (FDO / "fdo_hw.c").read_text()
-    assert hw.count("fdo_mc_dev_quiesce(") == 4, "quiesce on port owners, CEETM pre-change, unregister and its rebroadcast"
+    assert hw.count("fdo_mc_dev_quiesce(") == 5, "quiesce on port owners, CEETM pre-change, VLAN and port unregister and its rebroadcast"
 
 
 ROOTS_HARNESS = r"""
@@ -394,13 +400,26 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #define spin_lock_bh(m) mutex_lock(m)
 #define spin_unlock_bh(m) mutex_unlock(m)
 #define time_after(a, b) ((long)((b) - (a)) < 0)
+#define time_before(a, b) time_after(b, a)
+#define WRITE_ONCE(x, v) ((x) = (v))
+static void fdo_bridge_mc_kick(unsigned long d) { (void)d; }
+static int br_revokes;
+static int fdo_bridge_mc_revoke(void) { br_revokes++; return 0; }
+#define ETH_HLEN 14
+#define VLAN_HLEN 4
+typedef struct { long v; } atomic_long_t;
+#define atomic_long_add(n, a) ((a)->v += (long)(n))
+struct mr_mfc { struct { struct { atomic_long_t pkt, bytes; unsigned long lastuse; } res; } mfc_un; };
+static struct mr_mfc mfc0, *fdo_mc_mfc[FDO_MC_MAX_GROUPS] = { &mfc0 };
+static u64 hw_pkts, hw_bytes;
 #define FMAN_PCD_FE_OWNER_MC 1
 struct hlist_node { int x; };
 struct fman { int x; };
-struct fman_pcd_mc_member { u32 tx_fqid; u16 eth_type; u8 dst[6], src[6]; };
+struct fman_pcd_mc_member { u32 tx_fqid; u16 eth_type, vlan_tci; u8 dst[6], src[6]; };
 static unsigned long jiffies = 1000;
 static bool rtnl, fdo_mc_hw_mutex, fdo_mc_lock, fenced;
 static int adds, dels, del_rc, pins;
+static u16 tci;
 #define THIS_MODULE 0
 static bool try_module_get(int m) { (void)m; pins++; return true; }
 static void module_put(int m) { (void)m; assert(pins > 0); pins--; }
@@ -415,17 +434,19 @@ static struct fdo_mc_hw hw, *fdo_mc_hw = &hw;
 static struct fdo_mc_table tbl, *fdo_mc_tbl = &tbl;
 static int fman_pcd_fe_flow_del_identified(struct fman *f, u8 p, const u8 *k, int n, int o, u64 t)
 { (void)f; (void)p; (void)k; (void)n; (void)o; assert(t == 42 && rtnl && !fdo_mc_lock); dels++; return del_rc; }
-static int fman_pcd_fe_mc_root_add(struct fman *f, u8 p, const u8 *k, int n, struct fman_pcd_mc_member *m, int c, u64 t)
-{ (void)f; (void)p; (void)k; (void)n; (void)m; (void)c; (void)t; adds++; return 0; }
+static int fman_pcd_fe_flow_get_stats_identified(struct fman *f, u8 p, const u8 *k, int n, int o, u64 t, u64 *pk, u64 *by, void *x)
+{ (void)f; (void)p; (void)k; (void)n; (void)o; (void)x; assert(t == 42 && !fdo_mc_lock); *pk = hw_pkts; *by = hw_bytes; return 0; }
+static int fman_pcd_fe_mc_root_add(struct fman *f, u8 p, u8 idx, const u8 *k, int n, struct fman_pcd_mc_member *m, int c, u64 t)
+{ assert(!idx); (void)f; (void)p; (void)k; (void)n; (void)m; (void)c; (void)t; adds++; return 0; }
 static int fman_pcd_fe_mc_root_update(struct fman *f, u8 p, const u8 *k, int n, struct fman_pcd_mc_member *m, int c, u64 t)
 { (void)f; (void)p; (void)k; (void)n; (void)m; (void)c; (void)t; return 0; }
 int fdo_mc_stream_group(const struct fdo_mc_table *t, const struct fdo_mc_key *s) { (void)t; (void)s; return 0; }
 int fdo_mc_chain_build(const struct fdo_mc_group *g, struct fdo_mc_node *out)
 { (void)g; memset(out, 0, sizeof(*out)); out->oif = 7; return 1; }
-bool fdo_mc_root_key(const struct fdo_mc_key *s, const u8 l4[4], u8 key[FDO_MC_ROOT_KEY_SIZE])
-{ (void)s; (void)l4; (void)key; return true; }
-static int fdo_mc_admit(const struct fdo_mc_root *r, const struct fdo_mc_node *c, unsigned int n, u8 *port, struct fman_pcd_mc_member *m)
-{ (void)r; (void)c; (void)n; (void)m; *port = 0x10; return 0; }
+bool fdo_mc_root_key(const struct fdo_mc_key *s, const u8 l4[4], u16 vid, u8 key[FDO_MC_ROOT_KEY_SIZE])
+{ (void)s; (void)l4; (void)vid; (void)key; return true; }
+static int fdo_mc_admit(const struct fdo_mc_root *r, const struct fdo_mc_node *c, unsigned int n, struct fdo_mc_lowered *lw)
+{ (void)r; (void)c; (void)n; memset(lw, 0, sizeof(*lw)); lw->port = 0x10; lw->oif[0] = 3; lw->m[0].vlan_tci = tci; return 0; }
 #define hash_add(t, n, k) ((void)(t), (void)(n), (void)(k))
 static u32 fdo_mc_root_hash(const struct fdo_mc_key *k, const u8 *l4) { (void)k; (void)l4; return 0; }
 static struct fdo_mc_root *fdo_mc_root_find(const struct fdo_mc_key *k, const u8 *l4) { (void)k; (void)l4; return NULL; }
@@ -445,6 +466,7 @@ int main(void)
 	pending(&hw.r[1]);
 	fenced = true;
 	assert(!fdo_mc_policy_revoke());
+	assert(br_revokes == 1);	/* bridged roots go in the same call */
 	assert(dels == 1 && r->state == FDO_MC_RS_FREE && hw.r[1].state == FDO_MC_RS_FREE && !hw.live);
 	assert(!pins);
 
@@ -464,6 +486,35 @@ int main(void)
 	assert(!fdo_mc_policy_revoke() && r->state == FDO_MC_RS_FREE && !pins);
 	assert(!rtnl && !fdo_mc_hw_mutex && !fdo_mc_lock);
 
+	/* The route gets the hardware's packets and L3 bytes, each once, also
+	 * the last ones before a delete; a new root counts from zero. */
+	fenced = false;
+	pending(r); reconcile(r);
+	hw_pkts = 10; hw_bytes = 10 * 114; jiffies++;
+	reconcile(r); reconcile(r);
+	assert(mfc0.mfc_un.res.pkt.v == 10 && mfc0.mfc_un.res.bytes.v == 1000);
+	assert(mfc0.mfc_un.res.lastuse == jiffies);
+	hw_pkts = 11; hw_bytes += 114;
+	rtnl = true; assert(!fdo_mc_dev_quiesce(0xff, 3)); rtnl = false;
+	assert(mfc0.mfc_un.res.pkt.v == 11 && mfc0.mfc_un.res.bytes.v == 1100);
+	hw_pkts = 2; hw_bytes = 228;
+	pending(r); r->pkts = r->bytes = 0; reconcile(r); reconcile(r);
+	assert(mfc0.mfc_un.res.pkt.v == 13);
+	rtnl = true; assert(!fdo_mc_dev_quiesce(0xff, 3)); rtnl = false;
+	hw_pkts = hw_bytes = 0;
+
+	/* A VLAN member (7) goes with its port (3), and with vlan_offload=0. */
+	fenced = false;
+	dels = 0;
+	pending(r); reconcile(r);
+	assert(!fdo_mc_vlan_flush() && !dels && r->state == FDO_MC_RS_INSTALLED);
+	rtnl = true; assert(!fdo_mc_dev_quiesce(0xff, 4) && !dels); rtnl = false;
+	rtnl = true; assert(!fdo_mc_dev_quiesce(0xff, 3) && dels == 1); rtnl = false;
+	tci = 20;
+	pending(r); reconcile(r);
+	assert(!fdo_mc_vlan_flush() && dels == 2 && r->state == FDO_MC_RS_FREE && !pins);
+	fenced = true;
+
 	/* A forwarded packet teaches a stream only while the fence is open. */
 	{
 		struct fdo_mc_key k = { .iif = 5 };
@@ -472,6 +523,10 @@ int main(void)
 		fdo_mc_learn(&k, l4, 7);
 		assert(!hw.live && r->state == FDO_MC_RS_FREE);
 		fenced = false;
+		/* A packet NFQUEUE held across the revocation teaches nothing. */
+		fdo_mc_learn(&k, l4, 7);
+		assert(hw.hold && !hw.live);
+		jiffies += FDO_MC_HOLD + 1;
 		fdo_mc_learn(&k, l4, 7);
 		assert(hw.live == 1 && r->state == FDO_MC_RS_PENDING && r->seen[0] == 7);
 	}
@@ -495,8 +550,8 @@ def test_policy_revocation_and_fence_cover_multicast_roots(tmp_path):
     types = src[src.index("#define FDO_MC_MAX_ROOTS"):src.index("static DEFINE_MUTEX(fdo_mc_hw_mutex);")]
     (tmp_path / "types.h").write_text(types)
     (tmp_path / "body.h").write_text("".join(_glue_fn(src, n) for n in (
-        "fdo_mc_root_free", "fdo_mc_root_delete", "fdo_mc_root_fail", "fdo_mc_oif_in",
-        "fdo_mc_root_reconcile", "fdo_mc_dev_quiesce", "fdo_mc_policy_revoke",
+        "fdo_mc_root_free", "fdo_mc_root_count", "fdo_mc_root_delete", "fdo_mc_root_fail", "fdo_mc_oif_in",
+        "fdo_mc_root_reconcile", "fdo_mc_dev_quiesce", "fdo_mc_vlan_flush", "fdo_mc_policy_revoke",
         "fdo_mc_root_seen", "fdo_mc_learn")))
     (tmp_path / "t.c").write_text(ROOTS_HARNESS)
     subprocess.run(["cc", "-std=gnu11", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
@@ -524,7 +579,7 @@ def test_streams_are_learnt_after_nat_and_never_for_ipsec():
     for gate in ("IPS_NAT_MASK", "secpath_exists(skb)", "dst_xfrm(skb_dst(skb))"):
         assert gate in rewritten, gate
     admit = _glue_fn(glue, "fdo_mc_admit")
-    assert "fdo_mc_xfrm_allows()" in admit and "fdo_hw_port_ttl_punt(*port)" in admit
+    assert "fdo_mc_xfrm_allows()" in admit and "fdo_hw_port_ttl_punt(lw->port)" in admit
     assert "XFRM_POLICY_FWD" in (FDO / "fdo_tunnel.c").read_text()
 
 

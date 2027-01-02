@@ -1,0 +1,85 @@
+From: VyOS LS1046A maintainers <ask20@vyos-ls1046a-build>
+Subject: [PATCH] netfilter: flowtable: no flow without an output device
+
+nft_dev_forward_path() ignores a path it cannot resolve: the bridge has no
+FDB entry for the next hop, or the neighbour is not valid. The flow is added
+with output interface 0. The fast path finds no such device, drops the next
+packet, tears the flow down, and the packet after that adds it again. Routed
+UDP to a quiet host behind a bridge lost 3% that way.
+
+Refuse the flow instead. Each packet tries again, so the flow is added once
+the path is known. 7.x already does this.
+---
+ net/netfilter/nf_flow_table_path.c | 36 +++++++++++++++++++++++++-----------
+ 1 file changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -216,10 +216,10 @@ static bool nft_flowtable_find_dev(const
+ 	return found;
+ }
+ 
+-static void nft_dev_forward_path(struct nf_flow_route *route,
+-				 const struct nf_conn *ct,
+-				 enum ip_conntrack_dir dir,
+-				 struct nft_flowtable *ft)
++static int nft_dev_forward_path(struct nf_flow_route *route,
++				const struct nf_conn *ct,
++				enum ip_conntrack_dir dir,
++				struct nft_flowtable *ft)
+ {
+ 	const struct dst_entry *dst = route->tuple[dir].dst;
+ 	struct net_device_path_stack stack;
+@@ -230,11 +230,16 @@ static void nft_dev_forward_path(struct
+ 	if (nft_dev_fill_forward_path(route, dst, ct, dir, ha, &stack) >= 0)
+ 		nft_dev_path_info(&stack, &info, ha, &ft->data);
+ 
+-	if (info.outdev)
+-		route->tuple[dir].out.ifindex = info.outdev->ifindex;
++	/* Without an output device the fast path drops the next packet and
++	 * tears the flow down. Leave the packets to the stack until the path
++	 * is known, as 7.x does.
++	 */
++	if (!info.outdev)
++		return -ENOENT;
++	route->tuple[dir].out.ifindex = info.outdev->ifindex;
+ 
+ 	if (!info.indev || !nft_flowtable_find_dev(info.indev, ft))
+-		return;
++		return 0;
+ 
+ 	route->tuple[!dir].in.ifindex = info.indev->ifindex;
+ 	for (i = 0; i < info.num_encaps; i++) {
+@@ -250,6 +255,8 @@ static void nft_dev_forward_path(struct
+ 		route->tuple[dir].out.hw_ifindex = info.hw_outdev->ifindex;
+ 		route->tuple[dir].xmit_type = info.xmit_type;
+ 	}
++
++	return 0;
+ }
+ 
+ /* nf_route() leaves protocol and ports out of the lookup, so IPsec policy
+@@ -452,11 +459,18 @@ int nft_flow_route(const struct nft_pkti
+ 	nft_default_forward_path(route, this_dst, dir);
+ 	nft_default_forward_path(route, other_dst, !dir);
+ 
+-	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH)
+-		nft_dev_forward_path(route, ct, dir, ft);
+-	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH)
+-		nft_dev_forward_path(route, ct, !dir, ft);
++	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
++	    nft_dev_forward_path(route, ct, dir, ft) < 0)
++		goto err_dst_release;
++	if (route->tuple[!dir].xmit_type == FLOW_OFFLOAD_XMIT_NEIGH &&
++	    nft_dev_forward_path(route, ct, !dir, ft) < 0)
++		goto err_dst_release;
+ 
+ 	return 0;
++
++err_dst_release:
++	dst_release(route->tuple[dir].dst);
++	dst_release(route->tuple[!dir].dst);
++	return -ENOENT;
+ }
+ EXPORT_SYMBOL_GPL(nft_flow_route);

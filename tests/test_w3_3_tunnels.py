@@ -171,9 +171,9 @@ def _function(source: str, signature: str) -> str:
     return source[start:end]
 
 
-def test_tunnel_offload_switch_is_default_off_and_built():
+def test_tunnel_offload_switch_is_default_on_and_built():
     source = (FDO_DIR / "fdo_tunnel.c").read_text()
-    assert re.search(r"^static bool fdo_tunnel_offload;$", source, re.MULTILINE)
+    assert re.search(r"^static bool fdo_tunnel_offload = true;$", source, re.MULTILINE)
     assert "module_param_cb(tunnel_offload, &fdo_tunnel_offload_ops, &fdo_tunnel_offload, 0644);" in source
     assert "fdo_tunnel.o" in (FDO_DIR / "Kbuild").read_text()
     assert "fdo_test_tunnel.o" in (FDO_DIR / "tests/Kbuild").read_text()
@@ -195,15 +195,15 @@ def test_replace_runs_tunnel_gate_only_when_enabled_and_fails_closed():
     assert "if (!fdo_tnl_enabled() || tnl->mode)" in encap
     assert "fdo_tnl_info_params(act->tunnel, tnl)" in encap
     assert "case FLOW_ACTION_TUNNEL_DECAP:" not in parse
-    # Only an approved encap returns 1; decap and every refusal return
-    # -EOPNOTSUPP, a non-tunnel flow returns 0.
-    assert gate.count("return 1;") == 1 and gate.count("return 0;") == 1
-    for verdict in ("FDO_TNL_DECAP_SOFTWARE", "FDO_TNL_NO_PATH", "FDO_TNL_TRANSIT",
+    # An approved flow returns 1 (encap) or 2 (decap), every refusal
+    # -EOPNOTSUPP, a non-tunnel flow 0.
+    assert gate.count("return decap ? 2 : 1;") == 1 and gate.count("return 0;") == 1
+    for verdict in ("FDO_TNL_NO_PATH", "FDO_TNL_TRANSIT",
                     "FDO_TNL_COMBO", "FDO_TNL_PATH_MISMATCH", "FDO_TNL_MTU",
                     "FDO_TNL_NO_EMITTER"):
         assert verdict in gate, verdict
-    assert "#ifndef FMAN_PCD_FE_TNL_INSERT" in gate
-    ok = gate.index("return 1;")
+    assert "#ifndef FMAN_PCD_FE_TNL_L2" in gate
+    ok = gate.index("return decap ? 2 : 1;")
     assert gate.rindex("if (v != FDO_TNL_OK", 0, ok) > gate.index("FDO_TNL_MTU")
     # Approved tunnel flows skip the z11 inner next-hop lookup, resolve the
     # underlay next hop through the neighbour path (so MAC changes republish)
@@ -212,9 +212,11 @@ def test_replace_runs_tunnel_gate_only_when_enabled_and_fails_closed():
     assert "key.nh_family = nh_v6 ? FDO_FLOW_NH_IPV6 : FDO_FLOW_NH_IPV4;" in replace
     assert "ether_addr_equal(key.next_hop_mac, tnl_path.eth.hdr)" in replace
     assert "ether_addr_equal(key.egress_mac, tnl_path.eth.hdr + ETH_ALEN)" in replace
-    assert "if (tnl_path.p.mode && (!tnl_encap || pppoe))" in replace
+    assert "if (tnl_path.p.mode && !tnl_encap)" in replace
     # The F-262 MTU block refuses an oversize-capable tunnel flow.
-    assert "emtu < fdo_tnl_rx_max_ip(in_mtu))" in replace
+    assert "if (!fdo_tnl_flow_mtu_ok(&key, in_mtu, emtu," in replace
+    # A port without a strip class keeps decap in software.
+    assert "if (key.tnl_decap && !key.table_idx) {" in replace
 
 
 def test_hw_insert_hands_template_to_f358_only():
@@ -222,7 +224,7 @@ def test_hw_insert_hands_template_to_f358_only():
     ins = _function(source, "static int fdo_fe_flow_insert(")
     blk = ins[ins.index("if (key->tnl_type) {"):]
     blk = blk[:blk.index("#endif")]
-    assert "#ifdef FMAN_PCD_FE_TNL_INSERT" in blk
+    assert "#ifdef FMAN_PCD_FE_TNL_L2" in blk
     assert "action.tnl_type = key->tnl_type;" in blk
     assert "memcpy(action.tnl_hdr, key->tnl_hdr, key->tnl_hdr_len);" in blk
     assert "return -EOPNOTSUPP;" in blk
@@ -233,7 +235,8 @@ def test_tunnel_flows_are_revoked():
     assert "!fdo_devchg_hit(f->key.tnl_ifindex) &&" in _function(
         source, "static int fdo_devchg_collect(")
     fib = _function(source, "static int fdo_fibchg_collect(")
-    assert "f->key.tnl_type &&" in fib and "f->key.tnl_remote" in fib
+    assert "fdo_flow_key_is_tnl(&f->key) &&" in fib
+    assert "f->key.tnl_remote" in fib and "f->key.tnl_local" in fib
     ev = _function(source, "static int fdo_pppoe_netdev_event(")
     assert "dev->type == ARPHRD_SIT || dev->type == ARPHRD_TUNNEL6" in ev
     assert "event == NETDEV_CHANGE" in ev

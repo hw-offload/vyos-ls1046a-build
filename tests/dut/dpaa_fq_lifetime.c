@@ -34,6 +34,7 @@ struct dpaa_fq {
 #define DPAA_GENALLOC_OFF 0
 #define FQ_TYPE_RX_DEFAULT 1
 #define FQ_TYPE_RX_PCD 2
+#define FQ_TYPE_RX_ERROR 3
 #define DPAA_ASSERT(x) ((void)0)
 #define pr_debug(...) ((void)0)
 #define smp_wmb() ((void)0)

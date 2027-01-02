@@ -158,8 +158,8 @@ FDO_MC_EXPORT(fdo_mc_chain_build);
  * refused replace can still retire the old group.
  */
 enum fdo_mc_reason fdo_mc_mfc_lower(const s32 *vif_ifindex, const u8 *vif_ok,
-				    unsigned int parent, const u8 *ttls,
-				    int minvif, int maxvif,
+				    unsigned int parent, bool any_src,
+				    const u8 *ttls, int minvif, int maxvif,
 				    struct fdo_mc_listener *out,
 				    unsigned int *n, s32 *iif)
 {
@@ -177,8 +177,14 @@ enum fdo_mc_reason fdo_mc_mfc_lower(const s32 *vif_ifindex, const u8 *vif_ok,
 	if (maxvif > FDO_MC_MAX_VIFS)
 		maxvif = FDO_MC_MAX_VIFS;
 	for (v = minvif; v < maxvif; v++) {
-		if ((unsigned int)v == parent || ttls[v] == 255)
+		if (ttls[v] == 255)
 			continue;
+		if ((unsigned int)v == parent) {
+			/* ipmr skips the ingress for (*,G) only. */
+			if (any_src)
+				continue;
+			return FDO_MC_R_OIF;
+		}
 		if (!vif_ifindex[v] || !vif_ok[v])
 			return FDO_MC_R_OIF;
 		if (*n == FDO_MC_MAX_LISTENERS)
@@ -800,7 +806,7 @@ FDO_MC_EXPORT(fdo_mc_stream_group);
  * and bridged groups stay in software.
  */
 bool fdo_mc_root_key(const struct fdo_mc_key *stream, const u8 l4[4],
-		     u8 out[FDO_MC_ROOT_KEY_SIZE])
+		     u16 vid, u8 out[FDO_MC_ROOT_KEY_SIZE])
 {
 	memset(out, 0, FDO_MC_ROOT_KEY_SIZE);
 	if (stream->any_src)
@@ -821,6 +827,9 @@ bool fdo_mc_root_key(const struct fdo_mc_key *stream, const u8 l4[4],
 	}
 	out[41] = 17;	/* IPPROTO_UDP */
 	memcpy(out + 42, l4, 4);
+	/* F-259: the outer VID, 0 for an untagged ingress. */
+	out[46] = vid >> 8;
+	out[47] = vid & 0xff;
 	return true;
 }
 FDO_MC_EXPORT(fdo_mc_root_key);

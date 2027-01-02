@@ -369,20 +369,25 @@ static void test_mfc_lower(void)
 	ttls[1] = 1;
 	ttls[2] = 64;
 	/* The FE cannot enforce a vif TTL threshold above 1. */
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_TTL);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_TTL);
 	CHECK(iif == 5);
 	ttls[2] = 0;	/* would forward an expiring packet */
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_TTL);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_TTL);
 	ttls[2] = 1;
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OK);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OK);
 	CHECK(iif == 5 && n == 2 && out[0].oif == 6 && out[1].oif == 7 && out[1].ttl_min == 1);
+	/* ipmr sends an (S,G) back out of its ingress if that vif has a threshold. */
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, false, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OIF && iif == 5);
+	ttls[0] = 255;
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, false, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OK && n == 2);
+	ttls[0] = 1;
 	/* maxvif is exclusive. */
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 2, out, &n, &iif) == FDO_MC_R_OK && n == 1);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 2, out, &n, &iif) == FDO_MC_R_OK && n == 1);
 	ttls[3] = 1;	/* non-FDO egress */
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OIF && iif == 5);
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 3, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF && iif == 8);
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 9, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF && iif == 0);
-	CHECK(fdo_mc_mfc_lower(ifx, ok, FDO_MC_MAX_VIFS, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_OIF && iif == 5);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 3, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF && iif == 8);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 9, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF && iif == 0);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, FDO_MC_MAX_VIFS, true, ttls, 0, 4, out, &n, &iif) == FDO_MC_R_IIF);
 
 	for (v = 1; v < FDO_MC_MAX_VIFS; v++) {
 		ifx[v] = 100 + v;
@@ -391,10 +396,10 @@ static void test_mfc_lower(void)
 	}
 	for (v = 1; v <= FDO_MC_MAX_LISTENERS; v++)
 		ttls[v] = 1;
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, -3, 99, out, &n, &iif) == FDO_MC_R_OK);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, -3, 99, out, &n, &iif) == FDO_MC_R_OK);
 	CHECK(n == FDO_MC_MAX_LISTENERS);
 	ttls[FDO_MC_MAX_LISTENERS + 1] = 1;
-	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, FDO_MC_MAX_VIFS, out, &n, &iif) == FDO_MC_R_LISTENERS);
+	CHECK(fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, FDO_MC_MAX_VIFS, out, &n, &iif) == FDO_MC_R_LISTENERS);
 }
 
 static void test_root_key_and_stream(void)
@@ -412,7 +417,7 @@ static void test_root_key_and_stream(void)
 
 	CHECK(FDO_MC_ROOT_KEY_SIZE == 50);
 	memset(key, 0xaa, sizeof(key));
-	CHECK(fdo_mc_root_key(&sg, l4, key));
+	CHECK(fdo_mc_root_key(&sg, l4, 0, key));
 	CHECK(key[0] == 0x40 && key[1] == 10 && key[4] == 1 && key[5] == 239 && key[8] == 1);
 	for (i = 9; i < 41; i++)
 		CHECK(key[i] == 0);
@@ -422,13 +427,14 @@ static void test_root_key_and_stream(void)
 	x = k6(g6, 5);
 	memcpy(x.src, s6, 16);
 	x.any_src = 0;
-	CHECK(fdo_mc_root_key(&x, l4, key));
+	CHECK(fdo_mc_root_key(&x, l4, 0xabc, key));
+	CHECK(key[46] == 0x0a && key[47] == 0xbc && !key[48] && !key[49]);
 	CHECK(key[0] == 0x60 && !key[1] && !key[8]);
 	CHECK(!memcmp(key + 9, s6, 16) && !memcmp(key + 25, g6, 16));
 	CHECK(key[41] == 17);
 	x = kl2(g6, 9, 0);
-	CHECK(!fdo_mc_root_key(&x, l4, key));	/* bridged stays software */
-	CHECK(!fdo_mc_root_key(&star, l4, key));	/* a template has no source */
+	CHECK(!fdo_mc_root_key(&x, l4, 0, key));	/* bridged stays software */
+	CHECK(!fdo_mc_root_key(&star, l4, 0, key));	/* a template has no source */
 
 	/* A stream takes its (S,G) group, else the (*,G) template. */
 	x = k4(IP(10, 0, 0, 2), IP(239, 1, 1, 1), 5);

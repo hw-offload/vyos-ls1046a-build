@@ -71,11 +71,12 @@ struct fdo_flow_key {
 	u32 ceetm_classid;
 	u32 nh_ifindex;
 	u8 nh_ip[16];
-	u8 tnl_type, tnl_hdr_len, tnl_hdr[40];
+	u8 tnl_type, tnl_hdr_len, tnl_hdr[40], tnl_decap, n_bond_peers;
 	u64 xfrm_id, in_xfrm_id, xfrm_policy_epoch;
 	int oif_phys_ifindex;
 };
 struct fman_pcd_fe_flow_action {
+	u8 tnl_decap;
 	u8 key[FDO_FE_KEY_SIZE_DUAL], key_size, table_idx;
 	u8 next_hop_mac[ETH_ALEN], egress_mac[ETH_ALEN];
 	u8 nat_flags, nat_sip[16], nat_dip[16], vlan_flags;
@@ -276,6 +277,13 @@ static int fdo_fe_flow_publish(struct fman *owner, u8 port, const u8 *key,
 	return 0;
 }
 
+/* No transit tunnels here; tests/test_w3_6_transit.py covers them. */
+static bool fdo_hw_transit_ok(u8 port, const struct fdo_flow_key *key)
+{
+	(void)port;
+	(void)key;
+	return false;
+}
 #include "fdo_hw_flow_family_body.h"
 #include "fdo_hw_publish_body.h"
 static bool fdo_hw_tx_fqid_live_locked(struct fdo_hw_pcd *guard, u32 tx_fqid)
@@ -294,6 +302,21 @@ static struct net_device *vlan_dev_real_dev(const struct net_device *dev) { retu
 static bool dpaa_ceetm_classid_is_live(struct net_device *dev, u32 classid) { (void)dev; (void)classid; return false; }
 static bool dpaa_ceetm_dscp_map_active(struct net_device *dev) { (void)dev; return false; }
 static bool fdo_hw_dev_has_soft_qdisc(u32 ifindex) { (void)ifindex; return false; }
+/* No tunnel flow here: the key builders stay the routed and UDP ones. */
+#define XFRM_POLICY_IN 0
+static bool fdo_tnl_enabled(void) { return false; }
+static bool fdo_tnl_net_xfrm_allows(const void *net, int dir) { (void)net; (void)dir; return false; }
+static u8 fdo_hw_get_tnl_class(u8 port, u8 decap) { (void)port; (void)decap; return 0; }
+static void fdo_fe_build_key_id(const struct fdo_flow_key *key, u8 *buf) { fdo_fe_build_key_dual(key, buf); }
+static u8 fdo_fe_build_key_for(const struct fdo_flow_key *key, u8 *buf)
+{
+	if (key->table_idx) {
+		fdo_fe_build_key_g4_udp(key, buf);
+		return FDO_FE_KEY_SIZE_G4_UDP;
+	}
+	fdo_fe_build_key_dual(key, buf);
+	return FDO_FE_KEY_SIZE_DUAL;
+}
 #include "fdo_fe_insert_body.h"
 #include "fdo_pppoe_port_body.h"
 

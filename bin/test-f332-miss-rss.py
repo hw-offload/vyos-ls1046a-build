@@ -21,7 +21,7 @@ PCD_C = Path("drivers/net/ethernet/freescale/fman/fman_pcd.c")
 
 def extract_fn(source: str, name: str) -> str:
     m = re.search(
-        rf"(?m)^(?:static )?(?:struct [a-zA-Z0-9_]+ \*\s*\n|(?:bool|int|void) ){re.escape(name)}\([^;]*?\n\{{\n",
+        rf"(?m)^(?:static )?(?:struct [a-zA-Z0-9_]+ \*\s*\n|(?:bool|int|void|u32|u8|unsigned int) ){re.escape(name)}\([^;]*?\n\{{\n",
         source,
     )
     if not m:
@@ -77,14 +77,40 @@ def check_tree(ktree: Path) -> None:
             *punt_fns,
             "fman_pcd_fe_node_set_miss_kg",
             "fman_pcd_punt_build_tcp_rss",
+            "fman_pcd_punt_ends",
+            "fman_pcd_punt_transit_want",
+            "fman_pcd_punt_ip_words",
+            "fman_pcd_punt_build_ip",
+            "fman_pcd_tnl_nia_locked",
+            "fman_pcd_tnl_release",
+            "fman_pcd_punt_nia_locked",
+            "fman_pcd_punt_attach_locked",
+            "fman_pcd_punt_detach_locked",
             "fman_pcd_fe_begin_disarm_punt_fence",
             "fman_pcd_ctl_punt_set",
+            "fman_pcd_ctl_punt_get",
         )
     )
     if punt:
         define = re.search(r"^#define FE_MISS_PLCR_NIA\s+\S+", pcd_c, re.M)
         assert define, "missing FE MISS PLCR NIA"
         pcd_fns = define[0] + "\n" + pcd_fns
+    # The harness runs the tree's own punt program and per-port state.
+    defs = [
+        re.search(pat, pcd_c, re.M | re.S)
+        for pat in (
+            r"^#define FMAN_PCD_PUNT_TCP_RSS_WORDS[^\n]*\n",
+            r"^#define FMAN_PCD_PUNT_IP_WORDS[^\n]*\n",
+            r"^#define FMAN_PCD_PUNT_TRANSIT_ANY(?:[^\n]*\\\n)+[^\n]*\n",
+            r"^static const u16 fman_pcd_punt_transit_v4\[\][^\n]*\n",
+            r"^static const u16 fman_pcd_punt_transit_v6\[\][^\n]*\n",
+            r"^#define FMAN_PCD_PUNT_SLOTS[^\n]*\n",
+            r"^static u32 fman_pcd_tnl_nia\[[^\n]*\n",
+            r"^static const u32 fman_pcd_punt_code\[\] = \{.*?^\};\n",
+            r"^struct fman_pcd_punt_port \{.*?^\};\n",
+        )
+    ]
+    assert all(defs), "missing F-364/F-365/F-366 parser programs"
     # Strip EXPORT_SYMBOL_GPL lines
     kg_fns = re.sub(r"^EXPORT_SYMBOL_GPL\([^)]+\);\s*$", "", kg_fns, flags=re.MULTILINE)
     pcd_fns = re.sub(r"^EXPORT_SYMBOL_GPL\([^)]+\);\s*$", "", pcd_fns, flags=re.MULTILINE)
@@ -93,6 +119,7 @@ def check_tree(ktree: Path) -> None:
         td_p = Path(td)
         (td_p / "f332_kg_body.h").write_text(kg_fns)
         (td_p / "f332_pcd_body.h").write_text(pcd_fns)
+        (td_p / "f364_punt_defs.h").write_text("".join(m[0] for m in defs))
         binary = td_p / "fman_miss_rss"
         subprocess.run(
             [

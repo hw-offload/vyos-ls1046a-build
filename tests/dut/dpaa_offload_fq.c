@@ -109,6 +109,7 @@ enum { NETREG_REGISTERED, NETREG_UNREGISTERING, NETREG_UNREGISTERED };
 #define QM_STASHING_EXCL_CTX 2
 #define QM_STASHING_EXCL_ANNOTATION 4
 #define DPAA_FQ_TD 0x400000
+#define DPAA_RX_ERROR_TD 0x10000
 #define FSL_QMAN_MAX_OAL 127
 #define MEM_TYPE_PAGE_ORDER0 1
 #define cpu_to_be16(x) (x)
@@ -397,7 +398,22 @@ int main(int argc, char **argv)
 		expect_offload_cgr = false;
 		expect_taildrop = true;
 		assert(dpaa_fq_init(&td_fq, true, NULL) == 0);
+		assert(last_taildrop == DPAA_RX_ERROR_TD);
+		assert(!(last_we_mask & QM_INITFQ_WE_OAC));
 		assert(last_fq_ctrl == (QM_FQCTRL_PREFERINCACHE | QM_FQCTRL_TDE));
+		/* as in production: no td_enable, ingress congestion group on */
+		qman_destroy_fq(&td_fq.fq_base);
+		td_fq = (struct dpaa_fq){ .fq_type = FQ_TYPE_RX_ERROR };
+		dpaa_setup_egress(&priv, &td_fq, mac.port[TX],
+				  &dpaa_fq_cbs.egress_ern);
+		priv.use_ingress_cgr = true;
+		last_taildrop = 0;
+		assert(dpaa_fq_init(&td_fq, false, NULL) == 0);
+		assert(last_taildrop == DPAA_RX_ERROR_TD);
+		assert((last_we_mask & QM_INITFQ_WE_TDTHRESH) &&
+		       !(last_we_mask & QM_INITFQ_WE_OAC));
+		assert((last_fq_ctrl & (QM_FQCTRL_TDE | QM_FQCTRL_CGE)) ==
+		       (QM_FQCTRL_TDE | QM_FQCTRL_CGE));
 		puts("td_enable preserves PREFERINCACHE and existing FQ flags");
 		return 0;
 	}

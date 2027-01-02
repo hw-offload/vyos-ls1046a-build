@@ -11,6 +11,7 @@
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define U64_MAX UINT64_MAX
@@ -33,6 +34,7 @@ typedef uint64_t u64;
 #define FMAN_PCD_FE_CLASS_MAC_MAX 2
 #define FMAN_PCD_FE_L2_DA_KEY_SIZE 16
 #define FMAN_PCD_FE_L2_DA_EKFC 0x74000000U
+#define FMAN_PCD_PUNT_TRANSIT_ESP 0x8
 
 typedef int netdevice_tracker;
 
@@ -54,6 +56,13 @@ struct nlattr { u8 value; };
 #define FDO_ATTR_FAMILY_MASK 1
 struct genl_info { struct nlattr *attrs[2]; };
 
+#ifndef U8_MAX
+#define U16_MAX 65535
+#define U8_MAX 255
+#endif
+static bool fdo_transit_offload;
+static int fdo_flow_transit_esp_flush(u8 hw_port_id) { (void)hw_port_id; return 0; }
+void fdo_hw_g4_esp_release(u8 hw_port_id);
 struct fdo_hw_port {
 	bool in_use;
 	u8 port_id;
@@ -62,6 +71,8 @@ struct fdo_hw_port {
 	u32 punt_mask;
 	u8 g4_udp_class;
 	u8 g4_esp_class;
+	u16 g4_esp_claims;
+	u8 tnl_class[2];
 	u8 l2_class;
 	bool g4_suspended_for_l2;
 	bool g4_esp_suspended_for_l2;
@@ -91,7 +102,7 @@ struct fdo_hw_pcd {
 };
 
 struct fman_pcd_fe_class_cfg {
-	u8 hxs_slot, key_size, hash_shift, code_words, mac_exclude_cnt;
+	u8 tnl_decap, hxs_slot, key_size, hash_shift, code_words, mac_exclude_cnt;
 	bool custom_gec;
 	u32 hash_mask, ekfc, gec[8];
 	u8 mac_exclude[FMAN_PCD_FE_CLASS_MAC_MAX][6];
@@ -102,7 +113,7 @@ struct fman_pcd_plcr_hw_profile {
 	u32 cir_bps, pir_bps, cbs_bytes, pbs_bytes;
 };
 
-static bool fdo_punt_rate_enable, fdo_punt_rate_validate;
+static bool fdo_punt_rate_enable;
 static const u32 fdo_punt_rate_cir = 1000, fdo_punt_rate_pir = 2000;
 static const u32 fdo_punt_rate_cbs = 8, fdo_punt_rate_pbs = 16;
 static struct fdo_hw_pcd *fdo_hw_pcd_inst;
@@ -226,6 +237,7 @@ static void module_put(void *module)
 	assert(module_refs > 0);
 	module_refs--;
 }
+static u32 fdo_hw_punt_wanted(struct fdo_hw_port *p);
 static int fdo_hw_punt_apply(struct fdo_hw_pcd *h, struct fdo_hw_port *p, u32 m)
 {
 	(void)h;
@@ -236,6 +248,14 @@ static int fdo_hw_punt_apply(struct fdo_hw_pcd *h, struct fdo_hw_port *p, u32 m)
 	return 0;
 }
 static u32 fdo_hw_punt_wanted(struct fdo_hw_port *p) { (void)p; return 0; }
+/* Strip classes have a harness of their own (tests/test_w3_3_strip_class.py). */
+#define FMAN_PCD_PUNT_DECAP 0x10U
+#define FMAN_PCD_FE_CLASS_NO_HXS 0xffU
+#define FDO_FE_KEY_SIZE_TNL 50
+static u8 fdo_hw_get_tnl_class(u8 port, u8 mode) { (void)port; (void)mode; return 0; }
+static bool fdo_tnl_enabled(void) { return false; }
+static void fdo_hw_tnl_close(u8 port) { (void)port; }
+static void fdo_hw_tnl_open(const struct fdo_hw_port *p) { (void)p; }
 static void fdo_flow_pppoe_flush(void)
 {
 	if (check_flush_family)
@@ -384,7 +404,7 @@ static void reset(void)
 {
 	disengage_rc = reserve_rc = engage_rc = punt_rc = 0;
 	disengages = engages = punt_engages = forgets = flushes = 0;
-	fdo_punt_rate_enable = fdo_punt_rate_validate = false;
+	fdo_punt_rate_enable = false;
 	punt_calls = prepare_calls = 0;
 	module_refs = 0;
 	prewarms = bridge_kicks = 0;
@@ -666,17 +686,17 @@ int main(void)
 	assert(fdo_hw_offload_disengage(0x10) == 0);
 	fdo_hw_pcd_teardown();
 
-	/* The load-time validation switch alone selects the punt policer. */
+	/* The load-time switch selects the punt policer. */
 	reset();
 	h = new_pcd();
-	fdo_punt_rate_validate = true;
+	fdo_punt_rate_enable = true;
 	assert(fdo_hw_offload_engage_profile(0x10, FMAN_PCD_FE_PROFILE_ROUTED,
 					     false, FDO_FAM_V4, 0, false) == 0);
 	assert(punt_engages == 1 && engages == 1);
 	assert(fdo_hw_offload_disengage(0x10) == 0);
 	fdo_hw_pcd_teardown();
 
-	/* With both switches off the port arms without a policer. */
+	/* With the switch off the port arms without a policer. */
 	reset();
 	h = new_pcd();
 	assert(fdo_hw_offload_engage_profile(0x10, FMAN_PCD_FE_PROFILE_ROUTED,

@@ -13,6 +13,10 @@ typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
+/* This channel's kernel: the forward path takes a context and is released. */
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#define LINUX_VERSION_CODE KERNEL_VERSION(7, 4, 0)
+
 #define ETH_ALEN 6
 #define ETH_P_IP 0x0800
 #define ETH_P_IPV6 0x86dd
@@ -74,6 +78,9 @@ struct net_device_path {
 		u16 id, proto;
 		u8 h_dest[ETH_ALEN] __aligned(2);
 	} encap;
+	struct {
+		enum { DEV_PATH_BR_VLAN_KEEP, DEV_PATH_BR_VLAN_TAG } vlan_mode;
+	} bridge;
 };
 
 struct net_device_path_stack {
@@ -90,7 +97,7 @@ struct fdo_flow_key {
 	u32 nh_ifindex;
 	u8 nh_ip[16];
 	u8 nh_family;
-	u8 tnl_type, tnl_hdr_len, tnl_hdr[40];
+	u8 tnl_type, tnl_hdr_len, tnl_hdr[40], tnl_decap;
 	u16 nat_sport, nat_dport, egress_mtu, vlan_ingress_vid;
 	u16 vlan_push_tci, vlan_push_tpid, vlan_push_tci2, vlan_push_tpid2;
 	u16 pppoe_push_sid, in_xfrm_tag;
@@ -104,12 +111,14 @@ struct fdo_flow_key {
 	u8 bond_peer_tidx[FDO_MAX_BOND_PEERS];
 } __attribute__((packed));
 
+struct dst_entry { struct net_device *dev; };
 struct flow_offload_tuple {
+	struct dst_entry *dst_cache;
 	int dir, iifidx, xmit_type;
 	u8 encap_num, in_vlan_ingress;
 	struct { u16 proto, id; } encap[NF_FLOW_TABLE_ENCAP_MAX];
 	struct {
-		int ifidx, hw_ifidx;
+		u32 ifidx;	/* 7.x: the lower port; dst_cache names PPP */
 		u8 h_dest[ETH_ALEN] __aligned(2);
 		u8 h_source[ETH_ALEN] __aligned(2);
 	} out;
@@ -122,6 +131,7 @@ struct flow_offload {
 struct fman {};
 struct fdo_hw_pcd {};
 struct fman_pcd_fe_flow_action {
+	u8 tnl_decap;
 	u8 key[FDO_FE_KEY_SIZE_DUAL], key_size, table_idx;
 	u8 next_hop_mac[ETH_ALEN], egress_mac[ETH_ALEN];
 	u8 nat_flags, nat_sip[16], nat_dip[16], vlan_flags;
@@ -208,7 +218,12 @@ static struct net_device *dev_get_by_index(void *net, int ifindex)
 
 static void dev_put(struct net_device *dev) { dev_refs--; }
 
-static int dev_fill_forward_path(const struct net_device *dev, const u8 *daddr,
+static struct dst_entry session_dst = { .dev = &session_dev };
+#define dst_dev_rcu(dst) ((dst)->dev)
+#define dev_net(dev) (&init_net)
+#define net_eq(a, b) ((a) == (b))
+
+static int mock_forward_path(const struct net_device *dev, const u8 *daddr,
 				 struct net_device_path_stack *stack)
 {
 	if (!rcu_depth || dev != &session_dev || !is_zero_ether_addr(daddr))
@@ -217,6 +232,22 @@ static int dev_fill_forward_path(const struct net_device *dev, const u8 *daddr,
 		return -ENODEV;
 	*stack = live_path;
 	return 0;
+}
+struct net_device_path_ctx { const struct net_device *dev; u16 ether_type; };
+static int held_paths;
+static int dev_fill_forward_path(struct net_device_path_ctx *ctx, struct net_device_path_stack *stack)
+{
+	static const u8 zero[ETH_ALEN];
+	int rc = mock_forward_path(ctx->dev, zero, stack);
+
+	if (rc >= 0)
+		held_paths++;
+	return rc;
+}
+static void dev_fill_forward_path_release(struct net_device_path_stack *stack)
+{
+	(void)stack;
+	held_paths--;
 }
 
 static bool fdo_pppoe_session_is_current(u64 epoch)
@@ -336,6 +367,21 @@ static bool dpaa_ceetm_dscp_map_active(struct net_device *dev) { (void)dev; retu
 #include "fdo_pppoe_port_body.h"
 #include "fdo_pppoe_cookie_body.h"
 #include "fdo_pppoe_path_body.h"
+/* No tunnel flow here: the key builders stay the routed and UDP ones. */
+#define XFRM_POLICY_IN 0
+static bool fdo_tnl_enabled(void) { return false; }
+static bool fdo_tnl_net_xfrm_allows(const void *net, int dir) { (void)net; (void)dir; return false; }
+static u8 fdo_hw_get_tnl_class(u8 port, u8 decap) { (void)port; (void)decap; return 0; }
+static void fdo_fe_build_key_id(const struct fdo_flow_key *key, u8 *buf) { fdo_fe_build_key_dual(key, buf); }
+static u8 fdo_fe_build_key_for(const struct fdo_flow_key *key, u8 *buf)
+{
+	if (key->table_idx) {
+		fdo_fe_build_key_g4_udp(key, buf);
+		return FDO_FE_KEY_SIZE_G4_UDP;
+	}
+	fdo_fe_build_key_dual(key, buf);
+	return FDO_FE_KEY_SIZE_DUAL;
+}
 #include "fdo_fe_insert_body.h"
 #include "fdo_flow_fe_install_body.h"
 
@@ -449,8 +495,8 @@ static void make_flow(struct flow_offload *flow, bool tagged)
 	out->dir = 0;
 	in->dir = 1;
 	out->xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
-	out->out.ifidx = session_dev.ifindex;
-	out->out.hw_ifidx = physical_dev.ifindex;
+	out->dst_cache = &session_dst;
+	out->out.ifidx = physical_dev.ifindex;
 	ether_addr_copy(out->out.h_dest, peer_mac);
 	ether_addr_copy(out->out.h_source, source_mac);
 	in->iifidx = physical_dev.ifindex;
@@ -488,7 +534,7 @@ static int test_cookie_and_snapshot(void)
 	key.pppoe_session = decap;
 	CHECK(!fdo_pppoe_path_current(&key));
 	flow.tuplehash[0].tuple.xmit_type = FLOW_OFFLOAD_XMIT_DIRECT;
-	flow.tuplehash[0].tuple.out.hw_ifidx = other_dev.ifindex;
+	flow.tuplehash[0].tuple.out.ifidx = other_dev.ifindex;
 	CHECK(fdo_flow_cookie_pppoe((unsigned long)&flow.tuplehash[1].tuple,
 				    &decap) == FDO_PPPOE_DECAP);
 	key.pppoe_session = decap;
@@ -584,6 +630,15 @@ static int test_live_path_validation(void)
 	CHECK(!fdo_pppoe_path_current(&key));
 	key.pppoe_session.vid = 0;
 	CHECK(fdo_pppoe_path_current(&key));
+	/* over a bridge that leaves the frame as it is, and no other */
+	live_path.path[2] = live_path.path[1];
+	live_path.path[1].type = DEV_PATH_BRIDGE;
+	live_path.path[1].dev = &vlan_dev;
+	live_path.num_paths = 3;
+	CHECK(fdo_pppoe_path_current(&key));
+	live_path.path[1].bridge.vlan_mode = DEV_PATH_BR_VLAN_TAG;
+	CHECK(!fdo_pppoe_path_current(&key));
+	make_path(false);
 	key.pppoe_session.sid = 0;
 	CHECK(!fdo_pppoe_path_current(&key));
 	CHECK(!rcu_depth && !dev_refs && !model_error);
@@ -641,5 +696,6 @@ int main(void)
 	    test_direct_and_replay_publication())
 		return 1;
 	puts("PPPoE live-path snapshot and direct/replay admission: passed");
+	CHECK(!held_paths);
 	return 0;
 }

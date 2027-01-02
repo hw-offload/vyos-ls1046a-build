@@ -42,6 +42,7 @@ static struct nf_conn_tstamp test_ts;
 static bool have_ts;
 static u64 now_ns;
 #define virt_addr_valid(p) ((void *)(p) == &test_flow.tuplehash[0].tuple || (void *)(p) == &test_flow.tuplehash[1].tuple)
+static unsigned int fdo_mss_max_ip(const struct nf_conn *ct, int dir, bool v6) { (void)ct; (void)dir; (void)v6; return 0; }
 static struct nf_conn_tstamp *nf_conn_tstamp_find(const struct nf_conn *ct) { (void)ct; return have_ts ? &test_ts : NULL; }
 static u64 ktime_get_real_ns(void) { return now_ns; }
 

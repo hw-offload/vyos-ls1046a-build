@@ -4,8 +4,8 @@
  *
  * specs/w3-3-tunnels-6in4-4in6-spec.md. Encap uses INSERT_L3_HDR (0x44)
  * with a fixed outer header template, built in the FE record by F-358.
- * Decap (REMOVE_FIRST_IP_HDR 0x19) needs a soft-parser hook for the RFC
- * 6040 ECN and inner TTL punt and stays in software.
+ * Decap uses REMOVE_FIRST_IP_HDR (0x19) in its own key class; the F-366 soft
+ * parser punts what RFC 6040 ECN and the inner TTL leave to Linux.
  *
  * With tunnel_offload=1, the replace path (fdo_flow_offload.c) recognises
  * sit/ip6tnl flows, applies the W2-6 holds and the fail-closed rules below
@@ -33,7 +33,7 @@
 #include <net/net_namespace.h>
 #include "include/fdo_internal.h"
 
-static bool fdo_tunnel_offload;
+static bool fdo_tunnel_offload = true;
 
 static int fdo_tunnel_offload_set(const char *val, const struct kernel_param *kp)
 {
@@ -49,6 +49,7 @@ static int fdo_tunnel_offload_set(const char *val, const struct kernel_param *kp
 	WRITE_ONCE(fdo_tunnel_offload, enabled);
 	if (!enabled)
 		rc = fdo_flow_tunnel_flush();
+	fdo_hw_tnl_resync();
 	mutex_unlock(&fdo_killswitch_mutex);
 out:
 	module_put(THIS_MODULE);
@@ -62,9 +63,9 @@ static const struct kernel_param_ops fdo_tunnel_offload_ops = {
 module_param_cb(tunnel_offload, &fdo_tunnel_offload_ops, &fdo_tunnel_offload, 0644);
 MODULE_PARM_DESC(tunnel_offload,
 		 "W3-3: classify 6in4 (sit) and 4in6 (ip6tnl ipip6) flows, "
-		 "count verdicts in tunnel_stats and offload approved encap "
-		 "flows with INSERT_L3_HDR (0x44); decap stays in software "
-		 "(default off)");
+		 "count verdicts in tunnel_stats and offload approved flows in "
+		 "both directions; TCP into a tunnel needs MSS clamping; decap "
+		 "needs ttl_punt and no g4_udp_class (default on)");
 
 static atomic64_t fdo_tnl_cnt[FDO_TNL_VERDICT_NR];
 
@@ -76,7 +77,6 @@ static const char *const fdo_tnl_names[FDO_TNL_VERDICT_NR] = {
 	[FDO_TNL_INHERIT_TTL]		= "inherit_ttl",
 	[FDO_TNL_INHERIT_TOS]		= "inherit_tos",
 	[FDO_TNL_DYNAMIC_DF]		= "dynamic_df",
-	[FDO_TNL_INHERIT_FLOWLABEL]	= "inherit_flowlabel",
 	[FDO_TNL_EXT_HDR]		= "ext_hdr",
 	[FDO_TNL_DSCP_COPY]		= "dscp_copy",
 	[FDO_TNL_NESTED]		= "nested",
@@ -152,12 +152,11 @@ enum fdo_tnl_verdict fdo_tnl_check(const struct fdo_tnl_params *p)
 		return FDO_TNL_NESTED;
 	if (!p->ttl)
 		return FDO_TNL_INHERIT_TTL;
-	if (p->inherit_tos)
+	/* 0x44 has a flag for it, for an outer IPv6 header only. */
+	if (p->inherit_tos && p->mode != FDO_TNL_4IN6)
 		return FDO_TNL_INHERIT_TOS;
 	if (p->dynamic_df)
 		return FDO_TNL_DYNAMIC_DF;
-	if (p->inherit_flowlabel)
-		return FDO_TNL_INHERIT_FLOWLABEL;
 	if (p->ext_hdr)
 		return FDO_TNL_EXT_HDR;
 	if (p->dscp_copy)
@@ -166,6 +165,26 @@ enum fdo_tnl_verdict fdo_tnl_check(const struct fdo_tnl_params *p)
 }
 #ifdef FDO_KUNIT_EXPORTS
 EXPORT_SYMBOL_GPL(fdo_tnl_check);
+#endif
+
+/* Decap only needs the endpoints: the fields of the header this end would
+ * write do not matter, and a packet with an extension header in front of the
+ * carried one never reaches the strip class. */
+enum fdo_tnl_verdict fdo_tnl_check_decap(const struct fdo_tnl_params *p)
+{
+	struct fdo_tnl_params q;
+
+	if (!p)
+		return FDO_TNL_BAD_MODE;
+	q = *p;
+	q.ttl = 1;
+	q.inherit_tos = false;
+	q.dynamic_df = false;
+	q.ext_hdr = false;
+	return fdo_tnl_check(&q);
+}
+#ifdef FDO_KUNIT_EXPORTS
+EXPORT_SYMBOL_GPL(fdo_tnl_check_decap);
 #endif
 
 /*
@@ -246,7 +265,7 @@ static bool fdo_tnl_link_nested_rcu(struct net_device *dev, int link)
 	if (!link)
 		return false;
 	lower = dev_get_by_index_rcu(dev_net(dev), link);
-	return !lower || lower->type != ARPHRD_ETHER;
+	return !lower || (lower->type != ARPHRD_ETHER && lower->type != ARPHRD_PPP);
 }
 
 static bool fdo_tnl_kind_is(const struct net_device *dev, const char *kind)
@@ -280,7 +299,7 @@ bool fdo_tnl_dev_params(struct net_device *dev, struct fdo_tnl_params *p)
 		/* sit clears DF when the path MTU drops below IPV6_MIN_MTU. */
 		p->dynamic_df = p->df && READ_ONCE(dev->mtu) < IPV6_MIN_MTU;
 		p->foreign_encap = t->encap.type != TUNNEL_ENCAP_NONE ||
-				   t->collect_md;
+				   t->collect_md || !net_eq(t->net, dev_net(dev));
 		/* ISATAP derives the IPv4 endpoint from each inner destination. */
 		if (dev->priv_flags & IFF_ISATAP)
 			p->dst.v4 = 0;
@@ -299,14 +318,17 @@ bool fdo_tnl_dev_params(struct net_device *dev, struct fdo_tnl_params *p)
 		p->src.v6 = t->parms.laddr;
 		p->dst.v6 = t->parms.raddr;
 		p->ttl = t->parms.hop_limit;
-		p->tos = ip6_tclass(t->parms.flowinfo);
-		p->flowlabel = be32_to_cpu(t->parms.flowinfo & IPV6_FLOWLABEL_MASK);
 		p->inherit_tos = flags & IP6_TNL_F_USE_ORIG_TCLASS;
-		p->inherit_flowlabel = flags & IP6_TNL_F_USE_ORIG_FLOWLABEL;
+		p->tos = p->inherit_tos ? 0 : ip6_tclass(t->parms.flowinfo);
+		/* IPv4 has no label to inherit: the same as none configured. */
+		if (!(flags & IP6_TNL_F_USE_ORIG_FLOWLABEL))
+			p->flowlabel = be32_to_cpu(t->parms.flowinfo &
+						   IPV6_FLOWLABEL_MASK);
 		p->ext_hdr = !(flags & IP6_TNL_F_IGN_ENCAP_LIMIT);
 		p->dscp_copy = flags & IP6_TNL_F_RCV_DSCP_COPY;
 		p->foreign_encap = t->encap.type != TUNNEL_ENCAP_NONE ||
-				   t->parms.collect_md;
+				   t->parms.collect_md ||
+				   !net_eq(t->net, dev_net(dev));
 		p->link = t->parms.link;
 		p->nested = fdo_tnl_link_nested_rcu(dev, p->link);
 		return true;
@@ -382,6 +404,7 @@ int fdo_tnl_info_params(const struct ip_tunnel_info *info,
 		p->src.v6 = info->key.u.ipv6.src;
 		p->dst.v6 = info->key.u.ipv6.dst;
 		p->flowlabel = be32_to_cpu(info->key.label);
+		p->inherit_tos = info->key.tos == 1;
 	} else {
 		p->mode = FDO_TNL_6IN4;
 		p->src.v4 = info->key.u.ipv4.src;
@@ -400,6 +423,7 @@ bool fdo_tnl_params_match(const struct fdo_tnl_params *dev,
 			  const struct fdo_tnl_params *rule)
 {
 	if (dev->mode != rule->mode || dev->ttl != rule->ttl ||
+	    (dev->mode == FDO_TNL_4IN6 && dev->inherit_tos != rule->inherit_tos) ||
 	    (dev->tos & ~INET_ECN_MASK) != (rule->tos & ~INET_ECN_MASK))
 		return false;
 	if (dev->mode == FDO_TNL_6IN4)
@@ -438,4 +462,56 @@ bool fdo_tnl_mtu_ok(unsigned int ingress, unsigned int tunnel,
 }
 #ifdef FDO_KUNIT_EXPORTS
 EXPORT_SYMBOL_GPL(fdo_tnl_mtu_ok);
+#endif
+
+/*
+ * The size a checked insert may reach with its outer header, for TCP whose
+ * ingress port admits more than the tunnel carries. The microcode punts a
+ * larger IPv4 DF packet, so Linux still sends ICMP for it. Any other larger
+ * packet it sends as is, so the callers also need the connection's segment
+ * size to fit (fdo_mss.c). 0 = no usable size.
+ */
+u16 fdo_tnl_checked_mtu(unsigned int tunnel, unsigned int lower,
+			unsigned int hdr_len)
+{
+	unsigned int mtu = min(tunnel + hdr_len, lower);
+
+	return tunnel && mtu >= IPV6_MIN_MTU && mtu < 0xffff ? mtu : 0;
+}
+#ifdef FDO_KUNIT_EXPORTS
+EXPORT_SYMBOL_GPL(fdo_tnl_checked_mtu);
+#endif
+
+/*
+ * The size rule once the ingress port (MTU @ingress) and the flow's route MTU
+ * (@route, 0 = unknown) are known. False keeps the flow in software.
+ *
+ * Decap: a strip record has no size check, so whatever the port admits must
+ * fit the route once the outer header is gone. Encap: the same for the carried
+ * packet, except that TCP gets a check in the record (@key->egress_mtu, with
+ * the outer header counted).
+ */
+bool fdo_tnl_flow_mtu_ok(struct fdo_flow_key *key, unsigned int ingress,
+			 unsigned int route, unsigned int tcp_ip)
+{
+	unsigned int rx_max = fdo_tnl_rx_max_ip(ingress);
+	u16 mtu;
+
+	if (!fdo_flow_key_is_tnl(key) || !route)
+		return true;
+	if (key->tnl_decap)
+		return rx_max <= route + (key->tnl_decap == 1 ?
+					  FDO_TNL_V6_HDR_LEN : FDO_TNL_V4_HDR_LEN);
+	if (rx_max <= route && !key->egress_mtu)
+		return true;
+	if (key->l4_proto != IPPROTO_TCP)
+		return false;
+	mtu = fdo_tnl_checked_mtu(route, U16_MAX - 1, key->tnl_hdr_len);
+	if (!mtu || !tcp_ip || tcp_ip > route)
+		return false;
+	key->egress_mtu = min_not_zero(key->egress_mtu, mtu);
+	return true;
+}
+#ifdef FDO_KUNIT_EXPORTS
+EXPORT_SYMBOL_GPL(fdo_tnl_flow_mtu_ok);
 #endif

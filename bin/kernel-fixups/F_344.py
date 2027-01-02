@@ -9,7 +9,8 @@
 
 2. drivers/net/ethernet/freescale/fman/fman_pcd_plcr.c:
    - Add FMAN_PLCR_PKT_DIV (10000000000ULL), FMAN_PLCR_MAX_PKT_RATE (14880952ULL),
-     and FMAN_PLCR_MAX_PKT_BURST (2048U).
+     and FMAN_PLCR_MAX_PKT_BURST (65536U; PBS is a 32-bit packet count,
+     RM 5.11.4.33.8, so this is a sanity bound and not a silicon limit).
    - Update plcr_get_inforate(), plcr_calc_rates(), and plcr_build_profile() so
      pkt_mode uses FMAN_PLCR_PKT_DIV, unscaled cbs/pbs bursts, sets
      FMAN_PLCR_PEMODE_PKT, and clears FMAN_PLCR_PEMODE_FLS_L2.
@@ -88,7 +89,7 @@ PLCR_CONST_NEW = """#define FMAN_PLCR_BYTE_DIV\t\t80000000000ULL
 /* F-344: packet-mode divisor (1e9 * 10 tenth-ns = 1e10) & 10G 64B bounds. */
 #define FMAN_PLCR_PKT_DIV\t\t10000000000ULL
 #define FMAN_PLCR_MAX_PKT_RATE\t\t14880952ULL
-#define FMAN_PLCR_MAX_PKT_BURST\t\t2048U"""
+#define FMAN_PLCR_MAX_PKT_BURST\t\t65536U"""
 
 PLCR_STRUCT_OLD = """struct fman_pcd_plcr_profile {
 \tstruct list_head\tnode;

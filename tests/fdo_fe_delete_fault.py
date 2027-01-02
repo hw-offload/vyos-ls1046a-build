@@ -122,7 +122,10 @@ int main(void)
         start = source.index(call)
         rollback = source[start:source.index("return rc;", start)]
         assert "fdo_flow_withdraw_owned(" in rollback
-        assert "rc != -EAGAIN," in rollback
+        # -EAGAIN is refused before hardware: no removal may be owed for it.
+        assert ("rc != -EAGAIN," in rollback or
+                ("bool pre_hw_refusal = (rc == -EAGAIN ||" in rollback and
+                 "!pre_hw_refusal," in rollback))
 
 
 def _compile_and_run(harness, debug):
@@ -167,7 +170,7 @@ static unsigned int deletes;
 #define MODULE_PARM_DESC(...)
 #endif
 #define fdo_fe_build_key_dual(key, buf) ((buf)[0] = (key)->port_id)
-#define fdo_fe_build_key_g4_udp(key, buf) fdo_fe_build_key_dual(key, buf)
+#define fdo_fe_build_key_for(key, buf) (fdo_fe_build_key_dual(key, buf), FDO_FE_KEY_SIZE_DUAL)
 #define fdo_flow_hw_port(key) ((key)->port_id)
 #define fdo_hw_get_fman() (&fman)
 #define fman_pcd_fe_class_flow_del_identified(fm, port, table, key, len, owner, token) \

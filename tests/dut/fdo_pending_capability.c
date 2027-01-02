@@ -131,6 +131,7 @@ struct fdo_flow_key {
 	u64 family_policy_seq;
 	u64 xfrm_id, in_xfrm_id, xfrm_policy_epoch;
 	u16 in_xfrm_tag;
+	u8 tnl_decap;
 };
 static bool fdo_xfrm_id_live(u64 id);
 static u64 xfrm_fwd_policy_epoch(void);
@@ -150,6 +151,7 @@ static u64 fdo_hw_family_changed[64][2];
 static bool fdo_hw_family_seq_exhausted;
 static unsigned long fdo_hw_port_l2_only[4];
 static u8 fdo_hw_get_udp_class(u8 port) { (void)port; return 0; }
+static u8 fdo_hw_get_tnl_class(u8 port, u8 decap) { (void)port; (void)decap; return 0; }
 struct fman { int unused; };
 struct fdo_hw_port {
 	bool in_use, offload_engaged, module_pinned, fe_retained;
@@ -182,6 +184,13 @@ static void module_put(void *module)
 }
 static bool test_bit(u8 port, const unsigned long *map) { return false; }
 static unsigned long fdo_hw_get_enq_fe_off(void) { return 1; }
+/* No transit tunnels here; tests/test_w3_6_transit.py covers them. */
+static bool fdo_hw_transit_ok(u8 port, const struct fdo_flow_key *key)
+{
+	(void)port;
+	(void)key;
+	return false;
+}
 #include "pending_policy.h"
 
 static bool fdo_hw_vlan_offload_armed(void) { return atomic_load(&vlan_armed); }

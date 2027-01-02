@@ -34,6 +34,7 @@
 #     ynl --family fdo --dump dump-flows --output-json
 
 import argparse
+import os
 import json
 import socket
 import time
@@ -51,18 +52,30 @@ YNL = '/usr/local/bin/ynl'
 SPEC_FAMILY = 'fdo'
 FE_PORT = '/sys/kernel/debug/fman_pcd/0/fe_port'
 
-# Board-fixed physical map for the LS1046A board (port order rule):
-# interface name -> FMan hardware port id. This is the same
-# static mapping fdo.ko engages against; there is no per-port family read-back
-# op in the genl family, so configured families come from the running config
-# and the live/armed indicator comes from the fe_port debugfs node.
-HW_PORT = {
-    'eth0': 0x0c,   # left RJ45  (MAC5, mgmt)
-    'eth1': 0x0d,   # center RJ45 (MAC6)
-    'eth2': 0x09,   # right RJ45 (MAC2)
-    'eth3': 0x10,   # left SFP+  (MAC9)
-    'eth4': 0x11,   # right SFP+ (MAC10)
+# FMan RX port id of each LS1046A MAC, by device-tree node (must match
+# set_fdo_offload() in vyos.ifconfig.ethernet). There is no per-port family
+# read-back op in the genl family, so configured families come from the running
+# config and the live/armed indicator comes from the fe_port debugfs node.
+_MAC_PORT = {
+    'ethernet@e2000': 0x09,   # MAC2,  right RJ45
+    'ethernet@e8000': 0x0c,   # MAC5,  left RJ45
+    'ethernet@ea000': 0x0d,   # MAC6,  center RJ45
+    'ethernet@f0000': 0x10,   # MAC9,  left SFP+
+    'ethernet@f2000': 0x11,   # MAC10, right SFP+
 }
+
+
+def _hw_ports(root='/sys/class/net'):
+    """Interface name -> FMan RX port id, for the names in use now."""
+    ports = {}
+    for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        node = os.path.realpath(f'{root}/{name}/device/of_node')
+        if os.path.basename(node) in _MAC_PORT:
+            ports[name] = _MAC_PORT[os.path.basename(node)]
+    return ports
+
+
+HW_PORT = _hw_ports()
 # Reverse map (hw port id -> interface name) for ordered per-port listing.
 _HW_PORT_NAME = {v: k for k, v in HW_PORT.items()}
 

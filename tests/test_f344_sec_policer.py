@@ -290,7 +290,7 @@ def check_headers_and_sources(root: Path) -> None:
     plcr = _read(root, "drivers/net/ethernet/freescale/fman/fman_pcd_plcr.c")
     assert "#define FMAN_PLCR_PKT_DIV\t\t10000000000ULL" in plcr
     assert "#define FMAN_PLCR_MAX_PKT_RATE\t\t14880952ULL" in plcr
-    assert "#define FMAN_PLCR_MAX_PKT_BURST\t\t2048U" in plcr
+    assert "#define FMAN_PLCR_MAX_PKT_BURST\t\t65536U" in plcr
     assert "if (hw->pkt_mode)" in plcr
     assert "if (!hw->no_pmr)" in plcr
 
@@ -501,14 +501,14 @@ int main(void) {{
     bad = sec; bad.cbs_bytes = 0; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -EINVAL);
     bad = sec; bad.cir_bps = 14880953ULL; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
     bad = sec; bad.pir_bps = 14880953ULL; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
-    bad = sec; bad.cbs_bytes = 2049U; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
-    bad = sec; bad.pbs_bytes = 2049U; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
+    bad = sec; bad.cbs_bytes = 65537U; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
+    bad = sec; bad.pbs_bytes = 65537U; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
     bad = sec; bad.pir_bps = bad.cir_bps - 1; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
     bad = sec; bad.pbs_bytes = 0; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -ERANGE);
     bad = sec; bad.no_pmr = false; assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == -EINVAL);
 
     /* Min/max exact bounds accepted. */
-    bad = sec; bad.cir_bps = 1; bad.pir_bps = 14880952ULL; bad.cbs_bytes = 1; bad.pbs_bytes = 2048U;
+    bad = sec; bad.cir_bps = 1; bad.pir_bps = 14880952ULL; bad.cbs_bytes = 1; bad.pbs_bytes = 65536U;
     assert(fman_pcd_plcr_install(&pcd, 0, 254, &bad) == 0);
 
     /* Cross-mode / cross-port slot collision -> -EBUSY. */
@@ -568,6 +568,32 @@ int main(void) {{
     fman_pcd_plcr_destroy(&pcd, 0x10, slot);
     assert(sim_profiles[slot][0] & FMAN_PLCR_PEMODE_PI);
     assert(sim_profiles[slot][1] == (FMAN_PLCR_NIA_VALID | punt.next_nia));
+    /* A live rate change keeps the NIAs and the colour counters. */
+    struct fman_pcd_plcr_hw_profile rate = punt;
+    u32 before[16];
+    rate.cir_bps = rate.pir_bps = 1000U;
+    rate.cbs_bytes = rate.pbs_bytes = 16384U;
+    sim_r_cnt[slot] = 77;
+    sim_profiles[slot][9] = sim_profiles[slot][10] = 5;
+    memcpy(before, sim_profiles[slot], sizeof(before));
+    assert(fman_pcd_plcr_update_punt(&pcd, 0x10, slot, &rate) == 0);
+    for (int i = 1; i <= 3; i++) assert(sim_profiles[slot][i] == before[i]);
+    for (int i = 11; i < 16; i++) assert(sim_profiles[slot][i] == before[i]);
+    assert(sim_profiles[slot][8] == before[8]);
+    assert(sim_profiles[slot][4] && sim_profiles[slot][4] == sim_profiles[slot][6]);
+    assert(sim_profiles[slot][0] != before[0]);
+    assert(sim_profiles[slot][5] == 16384U && sim_profiles[slot][7] == 16384U);
+    assert(sim_profiles[slot][9] == ~0U && sim_profiles[slot][10] == ~0U);
+    assert(fman_pcd_plcr_read_counters(&pcd, 0x10, slot, &g, &y, &r) == 0 && r == 77);
+    assert(fman_pcd_plcr_update_punt(&pcd, 0x11, slot, &rate) == -ENOENT);
+    assert(fman_pcd_plcr_update_punt(&pcd, 0, 254, &rate) == -EINVAL);
+    rate.pbs_bytes = 65537U;
+    assert(fman_pcd_plcr_update_punt(&pcd, 0x10, slot, &rate) == -ERANGE);
+    rate.pbs_bytes = 32768U;
+    sim_drop_commit = true;
+    assert(fman_pcd_plcr_update_punt(&pcd, 0x10, slot, &rate) == -EUCLEAN);
+    sim_drop_commit = false;
+    assert(fman_pcd_plcr_update_punt(&pcd, 0x10, slot, &rate) == -EUCLEAN);
     assert(fman_pcd_plcr_destroy_punt(&pcd, 0x10, slot) == 0);
     assert(fman_pcd_plcr_alloc_punt(&pcd, 0x20, &punt, &slots[0]) == 0);
     assert(slots[0] == slot && sim_pmr_writes[0x10 - 1] == 1);

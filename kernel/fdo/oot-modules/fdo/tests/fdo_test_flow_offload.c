@@ -1029,16 +1029,27 @@ t0->encap[0].id = 10;
 KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c0, &pi), 0);
 KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), 0);
 
-/* t1 ingresses PPPoE session 7 -> decap; t0 with a tagged LAN side is
- * not supported. */
+/* t1 ingresses PPPoE session 7 -> decap, also with a tagged LAN side; t0 is
+ * not yet DIRECT: encap refused. */
 t1->encap_num = 1;
 t1->encap[0].proto = htons(ETH_P_PPP_SES);
 t1->encap[0].id = 7;
 t1->iifidx = 5;		/* the PPPoE physical port */
 KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c0, &pi), -EOPNOTSUPP);
+KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), FDO_PPPOE_DECAP);
+/* Two LAN tags, a tag the HW took off and an S-tag are refused. */
+t0->encap_num = 2;
+t0->encap[1].proto = htons(ETH_P_8021Q);
+t0->encap[1].id = 11;
+KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), -EOPNOTSUPP);
+t0->encap_num = 1;
+t0->in_vlan_ingress = BIT(0);
+KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), -EOPNOTSUPP);
+t0->in_vlan_ingress = 0;
+t0->encap[0].proto = htons(ETH_P_8021AD);
 KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), -EOPNOTSUPP);
 
-/* Untagged LAN side, but t0 not yet DIRECT: encap refused, decap ok. */
+/* Untagged LAN side. */
 t0->encap_num = 0;
 KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), FDO_PPPOE_DECAP);
 KUNIT_EXPECT_EQ(test, pi.sid, (u16)7);
@@ -1069,6 +1080,14 @@ KUNIT_EXPECT_EQ(test, pi.ifindex, 5);
 KUNIT_EXPECT_EQ(test, pi.session_ifindex, 12);
 KUNIT_EXPECT_MEMEQ(test, pi.peer_mac, ac, ETH_ALEN);
 KUNIT_EXPECT_MEMEQ(test, pi.src_mac, me, ETH_ALEN);
+
+/* A tagged LAN side changes nothing about the session. */
+t0->encap_num = 1;
+t0->encap[0].proto = htons(ETH_P_8021Q);
+KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c0, &pi), FDO_PPPOE_ENCAP);
+KUNIT_EXPECT_EQ(test, pi.vid, (u16)0);
+KUNIT_EXPECT_EQ(test, fdo_flow_cookie_pppoe(c1, &pi), FDO_PPPOE_DECAP);
+t0->encap_num = 0;
 
 /* Session 0 would key like a plain frame: refused both ways. */
 t1->encap[0].id = 0;

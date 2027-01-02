@@ -53,6 +53,7 @@
 #include <linux/if_ether.h>
 #include <linux/if_vlan.h>
 #include <linux/fsl/fman_pcd.h>
+#include <linux/fsl/fman_pcd_mc.h>
 #include <linux/fsl/dpaa_flow_offload.h>
 #include <linux/fsl/dpaa_wgfp.h>      /* WireGuard fast path family policy */
 #include <linux/netdevice.h>
@@ -327,6 +328,8 @@ static int fdo_vlan_offload_set(const char *val, const struct kernel_param *kp)
 		rc = fdo_flow_vlan_flush();
 		if (!rc)
 			rc = fdo_bridge_vlan_flush();
+		if (!rc)
+			rc = fdo_mc_vlan_flush();
 		fdo_vlan_disable_incomplete = rc != 0;
 		if (rc)
 			fdo_pr_err("hw: VLAN offload disable incomplete (%d); hardware records may remain, resolve retained owners or cold boot before enabling\n",
@@ -348,7 +351,7 @@ static const struct kernel_param_ops fdo_vlan_offload_ops = {
 };
 module_param_cb(vlan_offload, &fdo_vlan_offload_ops, &fdo_vlan_offload, 0644);
 MODULE_PARM_DESC(vlan_offload,
-		 "Single-tag 802.1Q VLAN pop/push FMan hardware offload (default 1; 0 withdraws live routed and bridge VLAN records; eth0/802.1ad/QinQ excluded)");
+		 "VLAN pop/push FMan hardware offload (default 1; 0 withdraws live routed and bridge VLAN records; pushing two tags: qinq_offload)");
 
 /*
  * Authoritative routed VLAN admission gate: switch on and ingress engaged.
@@ -360,7 +363,7 @@ bool fdo_hw_vlan_offload_armed_port(u8 hw_port_id)
 		     !test_bit(hw_port_id, fdo_hw_port_l2_only);
 
 	if (armed)
-		pr_info_once("fdo: single-tag 802.1Q VLAN hardware offload enabled (inline FE); eth0/802.1ad/QinQ excluded\n");
+		pr_info_once("fdo: VLAN hardware offload enabled (inline FE)\n");
 	return armed;
 }
 EXPORT_SYMBOL_GPL(fdo_hw_vlan_offload_armed_port);
@@ -546,16 +549,74 @@ static void fdo_hw_set_family_locked(u8 hw_port_id, u8 family_mask)
 }
 
 /* Flow admission for the preflight + insert gates, gated by the INGRESS
- * port's selected family mask. TCP/UDP only (both families). Returns 0 if the
- * flow may be hardware-offloaded on @hw_port_id, -EOPNOTSUPP otherwise (SW
- * fallback). */
+ * port's selected family mask. TCP/UDP (both families) and, when the port's
+ * parser program covers them, transit tunnels. Returns 0 if the flow may be
+ * hardware-offloaded on @hw_port_id, -EOPNOTSUPP otherwise (SW fallback). */
+static u8 fdo_hw_port_transit[0x28];
+
+/* W3-3: rows a port's strip records may use, [0] 4in6 and [1] 6in4. Open only
+ * while the port's parser programs select them (fdo_hw_punt_apply()). */
+static u8 fdo_hw_port_tnl_class[0x28][2];
+
+u8 fdo_hw_get_tnl_class(u8 hw_port_id, u8 tnl_decap)
+{
+	if (hw_port_id >= ARRAY_SIZE(fdo_hw_port_tnl_class) ||
+	    !tnl_decap || tnl_decap > 2)
+		return 0;
+	return READ_ONCE(fdo_hw_port_tnl_class[hw_port_id][tnl_decap - 1]);
+}
+
+static void fdo_hw_tnl_close(u8 hw_port_id)
+{
+	if (hw_port_id >= ARRAY_SIZE(fdo_hw_port_tnl_class))
+		return;
+	WRITE_ONCE(fdo_hw_port_tnl_class[hw_port_id][0], 0);
+	WRITE_ONCE(fdo_hw_port_tnl_class[hw_port_id][1], 0);
+}
+
+/* FMAN_PCD_PUNT_TRANSIT* bit a portless flow needs, 0 = never offloaded. */
+static u32 fdo_hw_transit_bit(const struct fdo_flow_key *key)
+{
+	if (key->l4_proto == IPPROTO_ESP)
+		return FMAN_PCD_PUNT_TRANSIT_ESP;
+	if (key->l3_proto == FDO_FLOW_L3_IPV4 &&
+	    (key->l4_proto == IPPROTO_IPIP || key->l4_proto == IPPROTO_IPV6 ||
+	     key->l4_proto == IPPROTO_GRE))
+		return FMAN_PCD_PUNT_TRANSIT;
+	return 0;
+}
+
+/*
+ * W3-6: a tunnel between two other hosts is only forwarded. Its record is the
+ * outer address pair and protocol, so a translated, encrypted or encapsulated
+ * one stays in software.
+ */
+static bool fdo_hw_transit_ok(u8 hw_port_id, const struct fdo_flow_key *key)
+{
+	u32 bit = fdo_hw_transit_bit(key);
+
+	if (!bit || hw_port_id >= ARRAY_SIZE(fdo_hw_port_transit) ||
+	    !(READ_ONCE(fdo_hw_port_transit[hw_port_id]) & bit))
+		return false;
+	/* A port that strips 6in4 parses on into it, past the routed table. */
+	if (key->l4_proto == IPPROTO_IPV6 &&
+	    (READ_ONCE(fdo_hw_port_transit[hw_port_id]) & FMAN_PCD_PUNT_DECAP))
+		return false;
+	return !key->nat_flags && !key->xfrm_id && !key->in_xfrm_id &&
+	       !fdo_flow_key_is_tnl(key) && !key->pppoe_sid && !key->pppoe_push_sid;
+}
+
 int fdo_hw_flow_family_ok(u8 hw_port_id, const struct fdo_flow_key *key)
 {
 	u8 fmask = fdo_hw_port_family_get(hw_port_id);
 
 	if (test_bit(hw_port_id, fdo_hw_port_l2_only))	/* pure L2_DA only */
 		return -EOPNOTSUPP;
-	if (key->l4_proto != IPPROTO_TCP && key->l4_proto != IPPROTO_UDP)
+	if (key->l4_proto != IPPROTO_TCP && key->l4_proto != IPPROTO_UDP &&
+	    !fdo_hw_transit_ok(hw_port_id, key))
+		return -EOPNOTSUPP;
+	/* A strip record serves one family inside the other. */
+	if (key->tnl_decap && (~fmask & (FDO_FAM_V4 | FDO_FAM_V6)))
 		return -EOPNOTSUPP;
 	if (key->l3_proto == FDO_FLOW_L3_IPV4)
 		return (fmask & FDO_FAM_V4) ? 0 : -EOPNOTSUPP;
@@ -689,6 +750,8 @@ struct fdo_hw_port {
 	u32             punt_mask;      /* F-266 FMAN_PCD_PUNT_* armed */
 	u8              g4_udp_class;   /* F-323 G4 UDP class row (1..3), 0=none */
 	u8              g4_esp_class;   /* F-323 G4 ESP class row (1..3), 0=none */
+	u16             g4_esp_claims;  /* inbound SAs that keep ESP transit closed */
+	u8              tnl_class[2];   /* F-366 strip class rows, 4in6 and 6in4 */
 	u8              l2_class;       /* F-324 G5b ETH-HXS L2_DA class row (1..3) */
 	u32             punt_plcr_last_red;
 	u64             punt_plcr_drops;
@@ -1113,8 +1176,29 @@ bool fdo_hw_flow_policy_current(const struct fdo_flow_key *key)
 static bool fdo_tcp_ctl_punt = true;
 static bool fdo_ttl_punt = true;
 
+#define FDO_HW_TRANSIT_ANY	(FMAN_PCD_PUNT_TRANSIT | FMAN_PCD_PUNT_TRANSIT_ESP)
+static bool fdo_transit_offload;
+module_param_named(transit_offload, fdo_transit_offload, bool, 0444);
+MODULE_PARM_DESC(transit_offload,
+		 "Offload forwarded ESP (IPv4, IPv6) and IPv4 GRE, IPIP and 6in4 by address pair; needs ttl_punt (default 0)");
+
+bool fdo_hw_transit_enabled(void)
+{
+	return fdo_transit_offload;
+}
+
 /* p->punt_mask after a failed change: matches no wanted mask */
 #define FDO_HW_PUNT_UNKNOWN	U32_MAX
+
+/* The strip classes the port's parser programs select take records. */
+static void fdo_hw_tnl_open(const struct fdo_hw_port *p)
+{
+	if (p->port_id >= ARRAY_SIZE(fdo_hw_port_tnl_class) ||
+	    !(READ_ONCE(fdo_hw_port_transit[p->port_id]) & FMAN_PCD_PUNT_DECAP))
+		return;
+	WRITE_ONCE(fdo_hw_port_tnl_class[p->port_id][0], p->tnl_class[0]);
+	WRITE_ONCE(fdo_hw_port_tnl_class[p->port_id][1], p->tnl_class[1]);
+}
 
 /* Caller holds h->lock, or has exclusive access to h (teardown). */
 static int fdo_hw_punt_apply(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
@@ -1124,6 +1208,10 @@ static int fdo_hw_punt_apply(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
 
 	if (want == p->punt_mask)
 		return 0;
+	/* No transit record may be published on a program that is changing. */
+	if (p->port_id < ARRAY_SIZE(fdo_hw_port_transit))
+		WRITE_ONCE(fdo_hw_port_transit[p->port_id], 0);
+	fdo_hw_tnl_close(p->port_id);
 	rc = fman_pcd_ctl_punt_set(h->fman, p->port_id, want);
 	if (rc) {
 		/*
@@ -1140,6 +1228,16 @@ static int fdo_hw_punt_apply(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
 	fdo_pr_info("hw: control punt 0x%x -> 0x%x on port 0x%02x\n",
 		    p->punt_mask, want, p->port_id);
 	p->punt_mask = want;
+	want &= FDO_HW_TRANSIT_ANY | FMAN_PCD_PUNT_DECAP;
+	if (want && p->port_id < ARRAY_SIZE(fdo_hw_port_transit)) {
+		u32 got = fman_pcd_ctl_punt_get(h->fman, p->port_id) & want;
+
+		if (got != want)
+			fdo_pr_warn("hw: port 0x%02x has tunnel parser bits 0x%x of 0x%x; the rest stays in software\n",
+				    p->port_id, got, want);
+		WRITE_ONCE(fdo_hw_port_transit[p->port_id], (u8)got);
+		fdo_hw_tnl_open(p);
+	}
 	return 0;
 }
 
@@ -1154,6 +1252,15 @@ static u32 fdo_hw_punt_wanted(const struct fdo_hw_port *p)
 		mask |= FMAN_PCD_PUNT_TCP_CTL;
 	if (READ_ONCE(fdo_ttl_punt))
 		mask |= FMAN_PCD_PUNT_TTL;
+	if (fdo_transit_offload && (mask & FMAN_PCD_PUNT_TTL)) {
+		mask |= FMAN_PCD_PUNT_TRANSIT;
+		/* Ending the parse at ESP would hide it from the SPI class. */
+		if (!p->g4_esp_class && !p->g4_esp_claims)
+			mask |= FMAN_PCD_PUNT_TRANSIT_ESP;
+	}
+	if (fdo_tnl_enabled() && (mask & FMAN_PCD_PUNT_TTL) &&
+	    p->tnl_class[0] && p->tnl_class[1])
+		mask |= FMAN_PCD_PUNT_DECAP;
 	return mask;
 }
 
@@ -1170,6 +1277,17 @@ static int fdo_punt_param_set(const char *val, const struct kernel_param *kp)
 	h = fdo_hw_pcd_inst;
 	if (rc || !h)
 		return rc;
+	if (kp->arg == &fdo_ttl_punt && !fdo_ttl_punt) {
+		/*
+		 * No multicast root may outlive the punt. None is added once
+		 * the parameter reads 0.
+		 */
+		rc = fdo_mc_policy_revoke();
+		if (rc) {
+			fdo_ttl_punt = true;
+			return rc;
+		}
+	}
 	mutex_lock(&h->lock);
 	for (i = 0; i < FDO_HW_MAX_PORTS; i++)
 		if (h->port[i].in_use)
@@ -1207,71 +1325,47 @@ MODULE_PARM_DESC(g4_udp_class,
  * CPU punt policer. Every routed ehash MISS passes it, including the first
  * packets of each connection and all traffic that stays in software, so PIR
  * is a per-port ceiling on software forwarding. The PIR default is the vendor
- * exception rate; PBS is the largest burst the PLCR driver accepts.
+ * exception rate. The vendor burst of 64 and a burst of 2048 both drop packets
+ * of 10G TCP starts before their flows reach hardware.
  */
 static bool fdo_punt_rate_enable;
-static bool fdo_punt_rate_validate;
 static unsigned int fdo_punt_rate_cir = 97656;
 static unsigned int fdo_punt_rate_pir = 195312;
-static unsigned int fdo_punt_rate_cbs = 1024;
-static unsigned int fdo_punt_rate_pbs = 2048;
+static unsigned int fdo_punt_rate_cbs = 8192;
+static unsigned int fdo_punt_rate_pbs = 16384;
 
-module_param_named(punt_rate_validate, fdo_punt_rate_validate, bool, 0444);
-MODULE_PARM_DESC(punt_rate_validate,
-		 "Lab only, load time: arm the unproven CPU punt policer on routed ports (default 0)");
+module_param_named(punt_rate_enable, fdo_punt_rate_enable, bool, 0444);
+MODULE_PARM_DESC(punt_rate_enable,
+		 "Meter routed ehash misses per port with an FMan policer, load time only (default 0)");
 
 module_param_named(punt_rate_cir, fdo_punt_rate_cir, uint, 0444);
 MODULE_PARM_DESC(punt_rate_cir, "FDO CPU punt policer CIR in packets/sec (default 97656)");
 module_param_named(punt_rate_pir, fdo_punt_rate_pir, uint, 0444);
 MODULE_PARM_DESC(punt_rate_pir, "FDO CPU punt policer PIR in packets/sec (default 195312)");
 module_param_named(punt_rate_cbs, fdo_punt_rate_cbs, uint, 0444);
-MODULE_PARM_DESC(punt_rate_cbs, "FDO CPU punt policer committed burst in packets (default 1024)");
+MODULE_PARM_DESC(punt_rate_cbs, "FDO CPU punt policer committed burst in packets (default 8192)");
 module_param_named(punt_rate_pbs, fdo_punt_rate_pbs, uint, 0444);
-MODULE_PARM_DESC(punt_rate_pbs, "FDO CPU punt policer peak burst in packets (default 2048)");
-
-static int fdo_punt_rate_enable_set(const char *val,
-				    const struct kernel_param *kp)
-{
-	bool requested;
-	int rc;
-
-	rc = kstrtobool(val, &requested);
-	if (rc)
-		return rc;
-	if (requested)
-		return -EOPNOTSUPP;
-	WRITE_ONCE(*(bool *)kp->arg, requested);
-	return 0;
-}
-
-static const struct kernel_param_ops fdo_punt_rate_enable_ops = {
-	.set = fdo_punt_rate_enable_set,
-	.get = param_get_bool,
-};
-module_param_cb(punt_rate_enable, &fdo_punt_rate_enable_ops,
-		&fdo_punt_rate_enable, 0644);
-MODULE_PARM_DESC(punt_rate_enable,
-		 "Enable per-port FMan PLCR on routed ehash MISS; unavailable until hardware validation");
+MODULE_PARM_DESC(punt_rate_pbs, "FDO CPU punt policer peak burst in packets (default 16384)");
 
 /* A profile the PLCR refuses would fail the port arm, so check it at load. */
 static void fdo_punt_rate_params_init(void)
 {
-	if (!fdo_punt_rate_validate)
+	if (!fdo_punt_rate_enable)
 		return;
-	if (fdo_punt_rate_cir < FDO_SEC_PLCR_RATE_MIN ||
+	if (fdo_punt_rate_cir < FDO_PUNT_PLCR_RATE_MIN ||
 	    fdo_punt_rate_pir < fdo_punt_rate_cir ||
-	    fdo_punt_rate_pir > FDO_SEC_PLCR_RATE_MAX ||
-	    fdo_punt_rate_cbs < FDO_SEC_PLCR_BURST_MIN ||
-	    fdo_punt_rate_cbs > FDO_SEC_PLCR_BURST_MAX ||
-	    fdo_punt_rate_pbs < FDO_SEC_PLCR_BURST_MIN ||
-	    fdo_punt_rate_pbs > FDO_SEC_PLCR_BURST_MAX) {
-		fdo_punt_rate_validate = false;
+	    fdo_punt_rate_pir > FDO_PUNT_PLCR_RATE_MAX ||
+	    fdo_punt_rate_cbs < FDO_PUNT_PLCR_BURST_MIN ||
+	    fdo_punt_rate_cbs > FDO_PUNT_PLCR_BURST_MAX ||
+	    fdo_punt_rate_pbs < FDO_PUNT_PLCR_BURST_MIN ||
+	    fdo_punt_rate_pbs > FDO_PUNT_PLCR_BURST_MAX) {
+		fdo_punt_rate_enable = false;
 		fdo_pr_warn("hw: invalid punt_rate params (%u/%u, %u/%u); punt policer stays off\n",
 			    fdo_punt_rate_cir, fdo_punt_rate_pir,
 			    fdo_punt_rate_cbs, fdo_punt_rate_pbs);
 		return;
 	}
-	fdo_pr_warn("hw: LAB ONLY: punt_rate_validate=1 arms the unproven CPU punt policer (cir=%u pir=%u pps, cbs=%u pbs=%u pkts)\n",
+	fdo_pr_info("hw: CPU punt policer on (cir=%u pir=%u pps, cbs=%u pbs=%u pkts per port)\n",
 		    fdo_punt_rate_cir, fdo_punt_rate_pir,
 		    fdo_punt_rate_cbs, fdo_punt_rate_pbs);
 }
@@ -1323,9 +1417,18 @@ static int fdo_hw_g4_esp_attach_locked(struct fdo_hw_pcd *h,
 	if (p->g4_esp_class)
 		return 0;
 	memcpy(cfg.gec, g4_esp_gec, sizeof(cfg.gec));
+	/* The class needs the parser to reach ESP: end its transit first. */
+	if (p->punt_mask & FMAN_PCD_PUNT_TRANSIT_ESP) {
+		rc = fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p) &
+				       ~FMAN_PCD_PUNT_TRANSIT_ESP);
+		if (rc)
+			return rc;
+	}
 	rc = fman_pcd_fe_class_attach(h->fman, p->port_id, &cfg, &idx);
-	if (rc)
+	if (rc) {
+		fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
 		return rc;
+	}
 	p->g4_esp_class = idx;
 	p->g4_esp_suspended_for_l2 = false;
 	fdo_pr_info("hw: G4 ESP class row %u armed on port 0x%02x (HXS 12, %uB)\n",
@@ -1389,6 +1492,165 @@ static void fdo_hw_g4_attach_port(struct fdo_hw_pcd *h, struct fdo_hw_port *p)
 }
 
 /*
+ * W3-3: attach the two strip classes (F-366). The caller applies the punt mask
+ * afterwards, because a program only selects a class that is there. Optional: on
+ * failure decap stays in software. Caller holds h->lock.
+ */
+static void fdo_hw_tnl_attach_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
+				     bool bridged)
+{
+	/* 0x0b/0x1b take the first IPv4/IPv6 header, 0x0c/0x1c the carried one
+	 * (measured on 210.10.1). The routed key has no lane for the latter, so
+	 * two hosts behind one tunnel could share a record there. */
+	static const u32 gec[2][8] = {
+		{	/* 4in6 */
+			0x8FFF1B08U,	/* [0..15]  outer IPv6 src */
+			0x8FFF1B18U,	/* [16..31] outer IPv6 dst */
+			0x87FF0C0CU,	/* [32..39] inner IPv4 src+dst */
+			0x80FF7200U,	/* [40]     inner protocol */
+			0x83FF7E00U,	/* [41..44] inner ports */
+			0x81FF0500U,	/* [45..46] outer VLAN1 TCI (0 if untagged) */
+			0x81FF0802U,	/* [47..48] PPPoE session ID (0 if none) */
+			/* [49] The byte behind the outer header, 4 under this mask
+			 * for a plain carried header (0x45) and for destination
+			 * options with one behind them (ip6_tnl's encapsulation
+			 * limit). Inner options or a fragment header give
+			 * another value, and miss. */
+			0x80BE1B28U,
+		}, {	/* 6in4 */
+			0x87FF0B0CU,	/* [0..7]   outer IPv4 src+dst */
+			0x8FFF1C08U,	/* [8..23]  inner IPv6 src */
+			0x8FFF1C18U,	/* [24..39] inner IPv6 dst */
+			0x80FF7200U,
+			0x83FF7E00U,
+			0x81FF0500U,
+			0x81FF0802U,
+			0x80FF0B00U,	/* [49]     outer version and length */
+		},
+	};
+	unsigned int i;
+	int rc;
+
+	if (!fdo_tnl_enabled() || !h->fman || !p->offload_engaged ||
+	    p->fe_retained || p->teardown_in_progress ||
+	    p->engaged_profile != FMAN_PCD_FE_PROFILE_ROUTED ||
+	    (p->l2_class && !bridged) || p->g4_udp_class)
+		return;
+	for (i = 0; i < ARRAY_SIZE(gec); i++) {
+		struct fman_pcd_fe_class_cfg cfg = {
+			.tnl_decap = i + 1,
+			.hxs_slot = FMAN_PCD_FE_CLASS_NO_HXS,
+			.key_size = FDO_FE_KEY_SIZE_TNL,
+			.hash_mask = 0x3ffU,
+			.custom_gec = true,
+		};
+		u8 idx = 0;
+
+		if (p->tnl_class[i])
+			continue;
+		memcpy(cfg.gec, gec[i], sizeof(cfg.gec));
+		rc = fman_pcd_fe_class_attach(h->fman, p->port_id, &cfg, &idx);
+		if (rc) {
+			pr_warn_ratelimited("fdo: hw: %s strip class attach port 0x%02x failed: %d; decap stays in software\n",
+					    i ? "6in4" : "4in6", p->port_id, rc);
+			return;
+		}
+		p->tnl_class[i] = idx;
+		fdo_pr_info("hw: %s strip class row %u armed on port 0x%02x\n",
+			    i ? "6in4" : "4in6", idx, p->port_id);
+	}
+}
+
+/* Caller holds h->lock and has withdrawn the port's strip records. */
+static int fdo_hw_tnl_detach_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p)
+{
+	unsigned int i;
+	int rc;
+
+	if (!p->tnl_class[0] && !p->tnl_class[1])
+		return 0;
+	/* The programs must stop selecting a class before it goes. */
+	rc = fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p) & ~FMAN_PCD_PUNT_DECAP);
+	if (rc)
+		return rc;
+	for (i = 0; i < ARRAY_SIZE(p->tnl_class); i++) {
+		if (!p->tnl_class[i])
+			continue;
+		rc = fman_pcd_fe_class_detach(h->fman, p->port_id, p->tnl_class[i]);
+		if (rc) {
+			if (rc != -EBUSY)
+				p->fe_retained = true;
+			return rc;
+		}
+		p->tnl_class[i] = 0;
+	}
+	return 0;
+}
+
+/*
+ * A decap flow needs the strip classes of a bridge member. It gets them only
+ * then: they take every 6in4 and 4in6 frame, also one that is just bridged and
+ * could use the L2 table. They stay until the port is disengaged. True
+ * when both take records.
+ */
+bool fdo_hw_tnl_ensure(u8 hw_port_id)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	bool open = false;
+	unsigned int i;
+
+	if (!h || !h->fman || !fdo_tnl_enabled())
+		return false;
+	mutex_lock(&h->lock);
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
+		struct fdo_hw_port *p = &h->port[i];
+
+		if (!p->in_use || p->port_id != hw_port_id)
+			continue;
+		if (p->l2_class) {
+			fdo_hw_tnl_attach_locked(h, p, true);
+			fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
+			open = fdo_hw_get_tnl_class(hw_port_id, 1) &&
+			       fdo_hw_get_tnl_class(hw_port_id, 2);
+		}
+		break;
+	}
+	mutex_unlock(&h->lock);
+	return open;
+}
+
+/* tunnel_offload changed: give every engaged port its strip classes, or take
+ * them away. Runs under kernel_param_lock(THIS_MODULE), like
+ * fdo_punt_param_set(). */
+void fdo_hw_tnl_resync(void)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_inst;
+	unsigned int i;
+	int rc;
+
+	if (!h || !h->fman)
+		return;
+	mutex_lock(&h->lock);
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
+		struct fdo_hw_port *p = &h->port[i];
+
+		if (!p->in_use || !p->offload_engaged || p->fe_retained ||
+		    p->teardown_in_progress)
+			continue;
+		if (fdo_tnl_enabled()) {
+			fdo_hw_tnl_attach_locked(h, p, false);
+			fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
+			continue;
+		}
+		rc = fdo_hw_tnl_detach_locked(h, p);
+		if (rc)
+			fdo_pr_warn("hw: strip class detach port 0x%02x failed: %d\n",
+				    p->port_id, rc);
+	}
+	mutex_unlock(&h->lock);
+}
+
+/*
  * W1-5: attach the 49B G4 ESP class table (HXS 12) on demand for an engaged
  * routed WAN port, independent of ask.g4_udp_class. Fails -EBUSY when G5b
  * bridge L2_DA (p->l2_class) owns ETH HXS so bridged ESP is never hijacked.
@@ -1427,6 +1689,91 @@ int fdo_hw_g4_esp_ensure(u8 hw_port_id, u8 *class_idx_out)
 out:
 	mutex_unlock(&h->lock);
 	return rc;
+}
+
+static struct fdo_hw_port *fdo_hw_port_by_id_locked(struct fdo_hw_pcd *h,
+						    u8 hw_port_id)
+{
+	unsigned int i;
+
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++)
+		if (h->port[i].in_use && h->port[i].port_id == hw_port_id)
+			return &h->port[i];
+	return NULL;
+}
+
+/*
+ * As fdo_hw_g4_esp_ensure(), for a port that may carry ESP transit flows: the
+ * FE refuses the class while the routed table has an ESP record. The claim
+ * stops new ones (fdo_hw_flow_publish_begin() admits under h->lock), then the
+ * present ones are withdrawn and go on in software. Success keeps the claim
+ * until fdo_hw_g4_esp_release(). Takes the flow lifecycle lock, so the caller
+ * must not hold h->lock or an fdo_xfrm lock.
+ */
+int fdo_hw_g4_esp_takeover(u8 hw_port_id, u8 *class_idx_out)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	struct fdo_hw_port *p;
+	bool flush;
+	int rc = 0;
+
+	if (!h || !h->fman || !fdo_transit_offload)
+		return fdo_hw_g4_esp_ensure(hw_port_id, class_idx_out);
+
+	mutex_lock(&h->lock);
+	p = fdo_hw_port_by_id_locked(h, hw_port_id);
+	if (!p || p->g4_esp_claims == U16_MAX) {
+		mutex_unlock(&h->lock);
+		return p ? -ENOSPC : -ENODEV;
+	}
+	p->g4_esp_claims++;
+	flush = !p->g4_esp_class;
+	if (flush && p->punt_mask & FMAN_PCD_PUNT_TRANSIT_ESP)
+		rc = fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
+	mutex_unlock(&h->lock);
+
+	if (!rc && flush)
+		rc = fdo_flow_transit_esp_flush(hw_port_id);
+	if (!rc)
+		rc = fdo_hw_g4_esp_ensure(hw_port_id, class_idx_out);
+	if (rc)
+		fdo_hw_g4_esp_release(hw_port_id);
+	return rc;
+}
+
+/*
+ * Ends one claim of fdo_hw_g4_esp_takeover(), after the SA's record is gone.
+ * The last one detaches the class and lets forwarded ESP use hardware again.
+ * A class that still has a record (-EBUSY) stays, and so does software ESP.
+ */
+void fdo_hw_g4_esp_release(u8 hw_port_id)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	struct fdo_hw_port *p;
+	int rc = 0;
+
+	if (!h || !h->fman || !fdo_transit_offload)
+		return;
+	mutex_lock(&h->lock);
+	p = fdo_hw_port_by_id_locked(h, hw_port_id);
+	if (!p || !p->g4_esp_claims || --p->g4_esp_claims)
+		goto out;
+	p->g4_esp_suspended_for_l2 = false;
+	if (!p->offload_engaged || p->fe_retained || p->teardown_in_progress)
+		goto out;
+	if (p->g4_esp_class && !READ_ONCE(fdo_g4_udp_class)) {
+		rc = fman_pcd_fe_class_detach(h->fman, p->port_id, p->g4_esp_class);
+		if (!rc) {
+			p->g4_esp_class = 0;
+			fdo_pr_info("hw: ESP class released on port 0x%02x\n", p->port_id);
+		} else if (rc != -EBUSY) {
+			p->fe_retained = true;
+		}
+	}
+	if (!rc)
+		fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
+out:
+	mutex_unlock(&h->lock);
 }
 
 /*
@@ -2301,8 +2648,10 @@ static int fdo_hw_offload_engage_profile(u8 hw_port_id,
 	 * ETH HXS L2_DA immediately under rtnl). */
 	p->g4_esp_suspended_for_l2 = false;
 	p->g4_suspended_for_l2 = skip_g4 && READ_ONCE(fdo_g4_udp_class);
-	if (!skip_g4)
+	if (!skip_g4) {
 		fdo_hw_g4_attach_port(h, p);
+		fdo_hw_tnl_attach_locked(h, p, false);
+	}
 	fdo_hw_set_family_locked(hw_port_id, family);
 	/* F-266: optional; a failure leaves the port engaged without it. */
 	fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
@@ -2670,6 +3019,7 @@ int fdo_hw_offload_disengage(u8 hw_port_id)
 		if (!rc) {
 			p->g4_udp_class = 0;
 			p->g4_esp_class = 0;
+			memset(p->tnl_class, 0, sizeof(p->tnl_class));
 			p->l2_class = 0;
 			p->g4_suspended_for_l2 = false;
 			p->g4_esp_suspended_for_l2 = false;
@@ -2883,6 +3233,7 @@ int fdo_hw_fe_reengage(u8 hw_port_id)
 	if (!rc) {
 		p->g4_udp_class = 0;
 		p->g4_esp_class = 0;
+		memset(p->tnl_class, 0, sizeof(p->tnl_class));
 		p->l2_class = 0;
 		p->g4_suspended_for_l2 = false;
 		p->g4_esp_suspended_for_l2 = false;
@@ -2899,6 +3250,7 @@ int fdo_hw_fe_reengage(u8 hw_port_id)
 		WRITE_ONCE(fdo_hw_enq_fe_off,
 			   fman_pcd_fe_enq_get_offset(h->fman));
 		fdo_hw_g4_attach_port(h, p);
+		fdo_hw_tnl_attach_locked(h, p, false);
 		fdo_hw_set_family_locked(hw_port_id, family);
 		/* F-332: re-arm F-266 control punt against the new miss_rss scheme. */
 		(void)fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
@@ -3309,7 +3661,7 @@ bool fdo_hw_port_ttl_punt(u8 hw_port_id)
 	bool armed = false;
 	unsigned int i;
 
-	if (!h)
+	if (!h || !READ_ONCE(fdo_ttl_punt))
 		return false;
 	mutex_lock(&h->lock);
 	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
@@ -3750,14 +4102,16 @@ static bool fdo_hw_l2_port_tearing_down(struct fdo_hw_pcd *h, u8 hw_port_id)
 	return false;
 }
 
-/* Stop routing new UDP flows into G4 class before withdrawing routed flows. */
+/* Stop new records for the G4 UDP and strip classes before withdrawing routed
+ * flows. */
 void fdo_hw_g4_pause_port(u8 hw_port_id)
 {
+	fdo_hw_tnl_close(hw_port_id);
 	if (hw_port_id < ARRAY_SIZE(fdo_hw_port_udp_class))
 		WRITE_ONCE(fdo_hw_port_udp_class[hw_port_id], 0);
 }
 
-/* Restore G4 UDP admission if withdrawal failed before G4 detach ran. */
+/* Restore that admission if withdrawal failed before G4 detach ran. */
 void fdo_hw_g4_resume_port(u8 hw_port_id)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
@@ -3773,6 +4127,8 @@ void fdo_hw_g4_resume_port(u8 hw_port_id)
 			    h->port[i].g4_udp_class)
 				WRITE_ONCE(fdo_hw_port_udp_class[hw_port_id],
 					   h->port[i].g4_udp_class);
+			if (h->port[i].offload_engaged && !h->port[i].fe_retained)
+				fdo_hw_tnl_open(&h->port[i]);
 			break;
 		}
 	}
@@ -3791,7 +4147,10 @@ bool fdo_hw_port_has_g4(u8 hw_port_id)
 	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
 		if (h->port[i].in_use && h->port[i].port_id == hw_port_id &&
 		    h->port[i].offload_engaged) {
-			has = h->port[i].g4_udp_class || h->port[i].g4_esp_class;
+			has = h->port[i].g4_udp_class || h->port[i].g4_esp_class ||
+			      /* beside an L2 class they need not go for it */
+			      (!h->port[i].l2_class &&
+			       (h->port[i].tnl_class[0] || h->port[i].tnl_class[1]));
 			break;
 		}
 	}
@@ -3839,7 +4198,8 @@ static void fdo_hw_g4_restore_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p
 		return;
 
 	if (p->g4_suspended_for_l2 && READ_ONCE(fdo_g4_udp_class)) {
-		fdo_hw_g4_attach_port(h, p);
+		if (!fdo_hw_tnl_detach_locked(h, p))
+			fdo_hw_g4_attach_port(h, p);
 	} else if (p->g4_esp_suspended_for_l2) {
 		/* Keep ESP pending on failure without reporting a failed L2 detach. */
 		rc = fdo_hw_g4_esp_attach_locked(h, p);
@@ -3847,7 +4207,11 @@ static void fdo_hw_g4_restore_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p
 			pr_warn_ratelimited("fdo: hw: G4 ESP class restore port 0x%02x failed: %d\n",
 					    p->port_id, rc);
 	}
-	p->g4_suspended_for_l2 = false;
+	/* A class that did not come back stays wanted: the bridge worker retries. */
+	if (p->g4_udp_class || !READ_ONCE(fdo_g4_udp_class))
+		p->g4_suspended_for_l2 = false;
+	fdo_hw_tnl_attach_locked(h, p, false);
+	fdo_hw_punt_apply(h, p, fdo_hw_punt_wanted(p));
 }
 
 static int fdo_hw_g4_detach_port_locked(struct fdo_hw_pcd *h,
@@ -3856,6 +4220,9 @@ static int fdo_hw_g4_detach_port_locked(struct fdo_hw_pcd *h,
 	bool had_udp = p->g4_udp_class != 0;
 	int rc;
 
+	rc = fdo_hw_tnl_detach_locked(h, p);
+	if (rc)
+		return rc;
 	if (p->g4_udp_class) {
 		if (p->port_id < ARRAY_SIZE(fdo_hw_port_udp_class))
 			WRITE_ONCE(fdo_hw_port_udp_class[p->port_id], 0);
@@ -4101,6 +4468,60 @@ int fdo_hw_l2_record(u8 hw_port_id, const u8 *key, u32 fqid, u8 act,
 		if (!rc || rc == -ENOENT)
 			fdo_hw_l2_fq_put_locked(h, fqid, out_ifindex);
 	}
+	mutex_unlock(&h->lock);
+	return rc;
+}
+
+/*
+ * W3-5: add or delete a bridged replication root. Each member holds a use of
+ * its TX FQ for as long as the chain can enqueue to it. FDO_L2_MC_FORGET only
+ * drops the uses, after the port's table was drained.
+ */
+int fdo_hw_l2_mc_root(u8 hw_port_id, const u8 *key,
+		      const struct fman_pcd_mc_member *m, const int *oif,
+		      unsigned int n, u64 token, enum fdo_l2_mc_op op)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	unsigned int held = op == FDO_L2_MC_ADD ? 0 : n;
+	u8 table_idx = 0;
+	int rc = 0;
+
+	if (!h)
+		return -ENODEV;
+	mutex_lock(&h->lock);
+	if (op == FDO_L2_MC_FORGET)
+		goto put;
+	if (!fdo_hw_l2_port_tbl(h, hw_port_id, &table_idx)) {
+		rc = op == FDO_L2_MC_DEL &&
+		     fdo_hw_l2_port_tearing_down(h, hw_port_id) ?
+		     -EAGAIN : -ENODEV;
+		goto out;
+	}
+	if (op == FDO_L2_MC_DEL) {
+		rc = fman_pcd_fe_class_flow_del_identified(h->fman, hw_port_id,
+							   table_idx, key,
+							   FMAN_PCD_FE_L2_DA_KEY_SIZE,
+							   FMAN_PCD_FE_OWNER_MC,
+							   token);
+		if (rc == -ENOENT)
+			rc = 0;
+		if (rc)
+			goto out;
+		goto put;
+	}
+	for (; held < n; held++) {
+		rc = fdo_hw_l2_fq_get_locked(h, m[held].tx_fqid, oif[held]);
+		if (rc)
+			goto put;
+	}
+	rc = fman_pcd_fe_mc_root_add(h->fman, hw_port_id, table_idx, key,
+				     FMAN_PCD_FE_L2_DA_KEY_SIZE, m, n, token);
+	if (!rc)
+		goto out;
+put:
+	while (held--)
+		fdo_hw_l2_fq_put_locked(h, m[held].tx_fqid, oif[held]);
+out:
 	mutex_unlock(&h->lock);
 	return rc;
 }
@@ -4481,6 +4902,7 @@ static int fdo_hw_netdev_event(struct notifier_block *nb, unsigned long event,
 		struct net_device *real = vlan_dev_real_dev(dev);
 		u8 parent_pid;
 
+		(void)fdo_mc_dev_quiesce(0xff, dev->ifindex);
 		if (!fdo_hw_dev_port(real, &parent_pid)) {
 			(void)fdo_flow_port_withdraw(0xff, dev->ifindex);
 		} else if (netif_is_bridge_master(real)) {
@@ -4618,31 +5040,59 @@ static struct notifier_block fdo_hw_netdev_nb = {
 	.notifier_call = fdo_hw_netdev_event,
 };
 
-static int fdo_hw_fe_engage_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
-				   enum fman_pcd_fe_profile profile)
+static struct fman_pcd_plcr_hw_profile
+fdo_punt_rate_profile(u32 cir, u32 pir, u32 cbs, u32 pbs)
 {
-	const struct fman_pcd_plcr_hw_profile hw = {
+	return (struct fman_pcd_plcr_hw_profile){
 		.trtcm = true,
 		.pkt_mode = true,
 		.no_pmr = true,
-		.cir_bps = fdo_punt_rate_cir,
-		.cbs_bytes = fdo_punt_rate_cbs,
-		.pir_bps = fdo_punt_rate_pir,
-		.pbs_bytes = fdo_punt_rate_pbs,
+		.cir_bps = cir,
+		.cbs_bytes = cbs,
+		.pir_bps = pir,
+		.pbs_bytes = pbs,
 	};
+}
+
+static int fdo_hw_fe_engage_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
+				   enum fman_pcd_fe_profile profile)
+{
+	struct fman_pcd_plcr_hw_profile hw;
 	int rc;
 
 	lockdep_assert_held(&h->lock);
-	if (profile != FMAN_PCD_FE_PROFILE_ROUTED ||
-	    !(READ_ONCE(fdo_punt_rate_enable) || fdo_punt_rate_validate))
+	if (profile != FMAN_PCD_FE_PROFILE_ROUTED || !fdo_punt_rate_enable)
 		return fman_pcd_fe_engage_profile(h->fman, p->port_id, 0,
 						  profile);
+	hw = fdo_punt_rate_profile(fdo_punt_rate_cir, fdo_punt_rate_pir,
+				   fdo_punt_rate_cbs, fdo_punt_rate_pbs);
 	rc = fman_pcd_fe_engage_routed_punt(h->fman, p->port_id, &hw);
 	if (!rc) {
 		p->punt_plcr_last_red = 0;
 		p->punt_plcr_drops = 0;
 	}
 	return rc;
+}
+
+/* Red packets on every port since load; survives a port re-arm. */
+static u64 fdo_punt_rate_drops;
+
+static int fdo_punt_rate_read_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p,
+				     u8 *id, u32 *green, u32 *yellow, u32 *red)
+{
+	u32 delta;
+	int rc;
+
+	lockdep_assert_held(&h->lock);
+	rc = fman_pcd_fe_punt_read_counters(h->fman, p->port_id, id, green,
+					    yellow, red);
+	if (rc)
+		return rc;
+	delta = *red - p->punt_plcr_last_red;
+	p->punt_plcr_last_red = *red;
+	p->punt_plcr_drops += delta;
+	fdo_punt_rate_drops += delta;
+	return 0;
 }
 
 static int fdo_punt_rate_stats_get(char *buf, const struct kernel_param *kp)
@@ -4657,14 +5107,13 @@ static int fdo_punt_rate_stats_get(char *buf, const struct kernel_param *kp)
 	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
 		struct fdo_hw_port *p = &h->port[i];
 		u32 green = 0, yellow = 0, red = 0;
-		u32 delta;
 		u8 profile_id = 0;
 		int rc;
 
 		if (!p->in_use)
 			continue;
-		rc = fman_pcd_fe_punt_read_counters(h->fman, p->port_id,
-						    &profile_id, &green, &yellow, &red);
+		rc = fdo_punt_rate_read_locked(h, p, &profile_id, &green,
+					       &yellow, &red);
 		if (rc == -ENOENT)
 			continue;
 		if (rc) {
@@ -4673,9 +5122,6 @@ static int fdo_punt_rate_stats_get(char *buf, const struct kernel_param *kp)
 					     p->port_id, profile_id, rc);
 			continue;
 		}
-		delta = red - p->punt_plcr_last_red;
-		p->punt_plcr_drops += delta;
-		p->punt_plcr_last_red = red;
 		len += sysfs_emit_at(buf, len,
 				     "port=0x%02x profile=%u green=%u yellow=%u red=%u red_total=%llu\n",
 				     p->port_id, profile_id,
@@ -4688,6 +5134,68 @@ static int fdo_punt_rate_stats_get(char *buf, const struct kernel_param *kp)
 	return len;
 }
 
+#if IS_ENABLED(CONFIG_NET_DEVLINK)
+/*
+ * One rate for every port, each with its own profile. A port that fails keeps
+ * its old rate; the ports already changed go back, so that they all run what
+ * devlink reports.
+ */
+static int fdo_punt_rate_set(struct fdo_hw_pcd *h, u32 rate, u32 burst)
+{
+	const struct fman_pcd_plcr_hw_profile new =
+		fdo_punt_rate_profile(rate, rate, burst, burst);
+	struct fman_pcd_plcr_hw_profile old;
+	unsigned int i;
+	int rc = 0;
+
+	mutex_lock(&h->lock);
+	old = fdo_punt_rate_profile(fdo_punt_rate_cir, fdo_punt_rate_pir,
+				    fdo_punt_rate_cbs, fdo_punt_rate_pbs);
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
+		if (!h->port[i].in_use)
+			continue;
+		rc = fman_pcd_fe_punt_set_rate(h->fman, h->port[i].port_id, &new);
+		if (rc == -ENOENT)
+			rc = 0;		/* not armed: takes the new rate when it is */
+		if (rc)
+			break;
+	}
+	if (rc) {
+		while (i--)
+			if (h->port[i].in_use)
+				(void)fman_pcd_fe_punt_set_rate(h->fman,
+								h->port[i].port_id,
+								&old);
+	} else {
+		fdo_punt_rate_cir = rate;
+		fdo_punt_rate_pir = rate;
+		fdo_punt_rate_cbs = burst;
+		fdo_punt_rate_pbs = burst;
+	}
+	mutex_unlock(&h->lock);
+	return rc;
+}
+
+static u64 fdo_punt_rate_drops_get(struct fdo_hw_pcd *h)
+{
+	unsigned int i;
+	u64 drops;
+
+	mutex_lock(&h->lock);
+	for (i = 0; i < FDO_HW_MAX_PORTS; i++) {
+		u32 green, yellow, red;
+		u8 id;
+
+		if (h->port[i].in_use)
+			(void)fdo_punt_rate_read_locked(h, &h->port[i], &id,
+							&green, &yellow, &red);
+	}
+	drops = fdo_punt_rate_drops;
+	mutex_unlock(&h->lock);
+	return drops;
+}
+#endif
+
 static const struct kernel_param_ops fdo_punt_rate_stats_ops = {
 	.get = fdo_punt_rate_stats_get,
 };
@@ -4696,7 +5204,7 @@ MODULE_PARM_DESC(punt_rate_stats,
 		 "Read per-port CPU punt PLCR green/yellow/red and cumulative red counters");
 
 /* ------------------------------------------------------------------------- */
-/* W1-6f (F-344): SEC packet-mode policer & devlink trap policer id 2        */
+/* W1-6f (F-344): SEC packet-mode policer, devlink trap policer id 2          */
 /* ------------------------------------------------------------------------- */
 
 static bool fdo_sec_rate_enable = true;
@@ -4716,10 +5224,6 @@ static struct {
 	u32 pbs_pkts;
 	u32 last_red;
 	u64 total_drops;
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
-	struct devlink *devlink;
-	struct devlink_trap_policer dl_policer;
-#endif
 } fdo_sec_plcr = {
 	.enabled = true,
 	.profile_id = FMAN_PCD_PLCR_SEC_PROFILE_ID,
@@ -4892,6 +5396,18 @@ static int fdo_devlink_policer_set(struct devlink *devlink,
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
 	int rc;
 
+	if (policer->id == FDO_PUNT_PLCR_ID) {
+		if (rate < FDO_PUNT_PLCR_RATE_MIN || rate > FDO_PUNT_PLCR_RATE_MAX ||
+		    burst < FDO_PUNT_PLCR_BURST_MIN ||
+		    burst > FDO_PUNT_PLCR_BURST_MAX)
+			return -EINVAL;
+		if (!h || !h->fman)
+			return -ENODEV;
+		rc = fdo_punt_rate_set(h, (u32)rate, (u32)burst);
+		if (rc)
+			NL_SET_ERR_MSG_MOD(extack, "punt policer hardware update failed");
+		return rc;
+	}
 	if (policer->id != FDO_SEC_PLCR_ID)
 		return -EINVAL;
 	if (rate < FDO_SEC_PLCR_RATE_MIN || rate > FDO_SEC_PLCR_RATE_MAX ||
@@ -4918,10 +5434,14 @@ static int fdo_devlink_policer_counter_get(struct devlink *devlink,
 	struct fman_pcd *pcd = (h && h->fman) ? fman_get_pcd(h->fman) : NULL;
 	int rc;
 
-	if (policer->id != FDO_SEC_PLCR_ID)
+	if (policer->id != FDO_SEC_PLCR_ID && policer->id != FDO_PUNT_PLCR_ID)
 		return -EINVAL;
 	if (!pcd)
 		return -ENODEV;
+	if (policer->id == FDO_PUNT_PLCR_ID) {
+		*p_drops = fdo_punt_rate_drops_get(h);
+		return 0;
+	}
 	mutex_lock(&fdo_sec_plcr_lock);
 	rc = fdo_hw_sec_plcr_counters_update_locked(pcd, NULL, NULL, NULL);
 	if (!rc)
@@ -4934,25 +5454,94 @@ static const struct devlink_ops fdo_devlink_ops = {
 	.trap_policer_set		= fdo_devlink_policer_set,
 	.trap_policer_counter_get	= fdo_devlink_policer_counter_get,
 };
+
+static struct {
+	struct devlink *devlink;
+	struct devlink_trap_policer policers[2];
+	size_t n;
+} fdo_dl;
+
+/* A meter that is off is left out: devlink cannot describe one. */
+static void fdo_hw_devlink_init(void)
+{
+	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
+	struct device *fman_dev;
+	struct devlink *dl;
+	int rc;
+
+	if (!h || !h->fman)
+		return;
+	fman_dev = fman_get_dev(h->fman);
+	if (!fman_dev)
+		return;
+	fdo_dl.n = 0;
+	if (fdo_punt_rate_enable)
+		fdo_dl.policers[fdo_dl.n++] = (struct devlink_trap_policer)
+			DEVLINK_TRAP_POLICER(FDO_PUNT_PLCR_ID,
+					     fdo_punt_rate_pir,
+					     fdo_punt_rate_pbs,
+					     FDO_PUNT_PLCR_RATE_MAX,
+					     FDO_PUNT_PLCR_RATE_MIN,
+					     FDO_PUNT_PLCR_BURST_MAX,
+					     FDO_PUNT_PLCR_BURST_MIN);
+	if (READ_ONCE(fdo_sec_plcr.active))
+		fdo_dl.policers[fdo_dl.n++] = (struct devlink_trap_policer)
+			DEVLINK_TRAP_POLICER(FDO_SEC_PLCR_ID,
+					     fdo_sec_plcr.pir_pps,
+					     fdo_sec_plcr.pbs_pkts,
+					     FDO_SEC_PLCR_RATE_MAX,
+					     FDO_SEC_PLCR_RATE_MIN,
+					     FDO_SEC_PLCR_BURST_MAX,
+					     FDO_SEC_PLCR_BURST_MIN);
+	if (!fdo_dl.n)
+		return;
+	dl = devlink_alloc(&fdo_devlink_ops, 0, fman_dev);
+	if (!dl) {
+		fdo_pr_warn("hw: devlink_alloc for the trap policers failed\n");
+		return;
+	}
+	devl_lock(dl);
+	rc = devl_trap_policers_register(dl, fdo_dl.policers, fdo_dl.n);
+	devl_unlock(dl);
+	if (rc) {
+		fdo_pr_warn("hw: devl_trap_policers_register failed (%d)\n", rc);
+		devlink_free(dl);
+		return;
+	}
+	devlink_register(dl);
+	fdo_dl.devlink = dl;
+}
+
+static void fdo_hw_devlink_exit(void)
+{
+	struct devlink *dl = fdo_dl.devlink;
+
+	if (!dl)
+		return;
+	fdo_dl.devlink = NULL;
+	devlink_unregister(dl);
+	devl_lock(dl);
+	devl_trap_policers_unregister(dl, fdo_dl.policers, fdo_dl.n);
+	devl_unlock(dl);
+	devlink_free(dl);
+}
+#else
+static void fdo_hw_devlink_init(void) { }
+static void fdo_hw_devlink_exit(void) { }
 #endif
 
 static void fdo_hw_sec_plcr_init(void)
 {
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
-	struct device *fman_dev;
 	struct fman_pcd *pcd;
 	u32 cir, pir, cbs, pbs;
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
-	struct devlink *dl;
-#endif
 	int rc;
 
 	WRITE_ONCE(fdo_sec_plcr.enabled, READ_ONCE(fdo_sec_rate_enable));
 	if (!h || !h->fman)
 		return;
 	pcd = fman_get_pcd(h->fman);
-	fman_dev = fman_get_dev(h->fman);
-	if (!pcd || !fman_dev)
+	if (!pcd)
 		return;
 
 	cir = fdo_sec_rate_cir;
@@ -4982,31 +5571,6 @@ static void fdo_hw_sec_plcr_init(void)
 		return;
 	}
 
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
-	fdo_sec_plcr.dl_policer = (struct devlink_trap_policer)
-		DEVLINK_TRAP_POLICER(FDO_SEC_PLCR_ID,
-				     fdo_sec_plcr.pir_pps,
-				     fdo_sec_plcr.pbs_pkts,
-				     FDO_SEC_PLCR_RATE_MAX,
-				     FDO_SEC_PLCR_RATE_MIN,
-				     FDO_SEC_PLCR_BURST_MAX,
-				     FDO_SEC_PLCR_BURST_MIN);
-	dl = devlink_alloc(&fdo_devlink_ops, 0, fman_dev);
-	if (!dl) {
-		fdo_pr_warn("hw: devlink_alloc for SEC policer failed\n");
-		return;
-	}
-	devl_lock(dl);
-	rc = devl_trap_policers_register(dl, &fdo_sec_plcr.dl_policer, 1);
-	devl_unlock(dl);
-	if (rc) {
-		fdo_pr_warn("hw: devl_trap_policers_register failed (%d)\n", rc);
-		devlink_free(dl);
-		return;
-	}
-	devlink_register(dl);
-	fdo_sec_plcr.devlink = dl;
-#endif
 	fdo_pr_info("hw: SEC packet-mode policer ready (slot %u, cir=%u pir=%u pps, cbs=%u pbs=%u pkts)\n",
 		    fdo_sec_plcr.profile_id, fdo_sec_plcr.cir_pps,
 		    fdo_sec_plcr.pir_pps, fdo_sec_plcr.cbs_pkts,
@@ -5018,18 +5582,6 @@ static void fdo_hw_sec_plcr_exit(void)
 	struct fdo_hw_pcd *h = fdo_hw_pcd_get();
 	struct fman_pcd *pcd = (h && h->fman) ? fman_get_pcd(h->fman) : NULL;
 
-#if IS_ENABLED(CONFIG_NET_DEVLINK)
-	if (fdo_sec_plcr.devlink) {
-		struct devlink *dl = fdo_sec_plcr.devlink;
-
-		fdo_sec_plcr.devlink = NULL;
-		devlink_unregister(dl);
-		devl_lock(dl);
-		devl_trap_policers_unregister(dl, &fdo_sec_plcr.dl_policer, 1);
-		devl_unlock(dl);
-		devlink_free(dl);
-	}
-#endif
 	mutex_lock(&fdo_sec_plcr_lock);
 	if (READ_ONCE(fdo_sec_plcr.active)) {
 		WRITE_ONCE(fdo_sec_plcr.active, false);
@@ -5056,6 +5608,7 @@ int fdo_hw_init(void)
 	fdo_punt_rate_params_init();
 	(void)fdo_hw_pcd_bringup();
 	fdo_hw_sec_plcr_init();
+	fdo_hw_devlink_init();
 	rc = register_netdevice_notifier(&fdo_hw_netdev_nb);
 	if (rc)
 		fdo_pr_warn("hw: register_netdevice_notifier failed (%d)\n", rc);
@@ -5093,6 +5646,7 @@ void fdo_hw_set_ready(bool ready)
 
 void fdo_hw_exit(void)
 {
+	fdo_hw_devlink_exit();
 	fdo_hw_sec_plcr_exit();
 	if (fdo_hw_netdev_notifier_registered) {
 		unregister_netdevice_notifier(&fdo_hw_netdev_nb);

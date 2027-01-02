@@ -147,8 +147,8 @@ enum fdo_mc_reason fdo_mc_key_admit(const struct fdo_mc_key *k);
 bool fdo_mc_dmac(const struct fdo_mc_key *k, u8 mac[6]);
 int fdo_mc_chain_build(const struct fdo_mc_group *g, struct fdo_mc_node *out);
 enum fdo_mc_reason fdo_mc_mfc_lower(const s32 *vif_ifindex, const u8 *vif_ok,
-				    unsigned int parent, const u8 *ttls,
-				    int minvif, int maxvif,
+				    unsigned int parent, bool any_src,
+				    const u8 *ttls, int minvif, int maxvif,
 				    struct fdo_mc_listener *out,
 				    unsigned int *n, s32 *iif);
 int fdo_mc_find(const struct fdo_mc_table *t, const struct fdo_mc_key *k);
@@ -184,6 +184,6 @@ void fdo_mc_flush(struct fdo_mc_table *t, unsigned int kinds);
 int fdo_mc_stream_group(const struct fdo_mc_table *t,
 			const struct fdo_mc_key *stream);
 bool fdo_mc_root_key(const struct fdo_mc_key *stream, const u8 l4[4],
-		     u8 out[FDO_MC_ROOT_KEY_SIZE]);
+		     u16 vid, u8 out[FDO_MC_ROOT_KEY_SIZE]);
 
 #endif /* _FDO_MC_H */

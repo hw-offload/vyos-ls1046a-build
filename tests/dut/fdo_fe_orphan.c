@@ -170,6 +170,7 @@ static struct fman *fdo_hw_get_fman(void) { return fman_ptr; }
 #define FDO_VLANF_PUSH 2
 #define FDO_VLANF_PPPOE_STRIP 4
 #define FDO_VLANF_PPPOE_INSERT 8
+#define FDO_VLANF_PUSH2 16
 #define FDO_IPSEC_OH_PORT 0x05
 #define FDO_MAX_BOND_PEERS 4
 struct fdo_pppoe_info {
@@ -180,7 +181,8 @@ struct fdo_pppoe_info {
 struct fdo_flow_key {
 	u8 port_id;
 	u8 id;
-	u8 l3_proto;
+	u8 l3_proto, l4_proto;
+	u8 tnl_type, tnl_decap;
 	u8 nat_flags;
 	u8 vlan_edit_flags;
 	u8 table_idx, n_bond_peers;
@@ -204,6 +206,14 @@ static void fdo_fe_build_key_dual(const struct fdo_flow_key *key,
 	memset(k, 0, FDO_FE_KEY_SIZE_DUAL);
 	k[0] = key->id;
 }
+
+/* k[0] tells the records apart, as for the routed key. */
+#define fdo_fe_build_key_id fdo_fe_build_key_dual
+#define fdo_flow_key_is_tnl(k) ((k)->tnl_type || (k)->tnl_decap)
+#define IPPROTO_ESP 50
+#define XFRM_POLICY_IN 0
+#define XFRM_POLICY_OUT 1
+static bool fdo_tnl_net_xfrm_allows(const void *net, int dir) { return true; }
 
 struct fdo_flow_pending {
 	struct list_head node;
@@ -441,6 +451,7 @@ static int nf_flow_table_revoke_match(struct net *net,
 }
 
 #include "fdo_fe_flush_body.h"
+static bool fdo_dscp_pcp_offload = true;
 #include "fdo_fe_nat_frag_flush_body.h"
 
 /* G3 fixture has one tracked owner and a successful software-only sweep. */

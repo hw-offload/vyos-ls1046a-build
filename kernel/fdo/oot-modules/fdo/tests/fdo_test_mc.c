@@ -124,7 +124,7 @@ static void fdo_mc_test_mfc_lower(struct kunit *test)
 	unsigned int n = 0;
 	s32 iif = 0;
 
-	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif),
+	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif),
 			FDO_MC_R_OK);
 	KUNIT_EXPECT_EQ(test, iif, 3);
 	KUNIT_ASSERT_EQ(test, n, 2u);	/* parent vif 0 and ttl 255 skipped */
@@ -132,9 +132,17 @@ static void fdo_mc_test_mfc_lower(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, out[1].oif, 6);
 
 	ok[3] = 0;
-	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 4, out, &n, &iif),
+	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 4, out, &n, &iif),
 			FDO_MC_R_OIF);
 	KUNIT_EXPECT_EQ(test, iif, 3);	/* known, so a refused replace can delete */
+
+	/* (S,G): the kernel would also send back out of the ingress vif */
+	ok[3] = 1;
+	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, false, ttls, 0, 4, out, &n, &iif),
+			FDO_MC_R_OIF);
+	ttls[0] = 255;
+	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, false, ttls, 0, 4, out, &n, &iif),
+			FDO_MC_R_OK);
 }
 
 static void fdo_mc_test_refusals(struct kunit *test)
@@ -163,7 +171,7 @@ static void fdo_mc_test_refusals(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fdo_mc_set(t, &k, l, 2, FDO_MC_GF_HOST, NULL),
 			FDO_MC_R_HOST);
 	KUNIT_EXPECT_LT(test, fdo_mc_find(t, &k), 0);
-	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, ttls, 0, 3, out, &n,
+	KUNIT_EXPECT_EQ(test, fdo_mc_mfc_lower(ifx, ok, 0, true, ttls, 0, 3, out, &n,
 					       &iif), FDO_MC_R_TTL);
 	KUNIT_EXPECT_STREQ(test, fdo_mc_reason_name(FDO_MC_R_HOST), "host");
 }
@@ -183,15 +191,21 @@ static void fdo_mc_test_encode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fman_pcd_mc_members_check(m, 2), -EEXIST);
 	m[1].tx_fqid = 0x1002;
 	KUNIT_EXPECT_EQ(test, fman_pcd_mc_members_check(m, 2), 0);
+	/* A port and a VLAN on it share the egress FQ. */
+	m[1].tx_fqid = 0x1001;
+	m[1].vlan_tci = 20;
+	KUNIT_EXPECT_EQ(test, fman_pcd_mc_members_check(m, 2), 0);
 
 	k.any_src = 0;
 	k.src[0] = 10;
-	KUNIT_ASSERT_TRUE(test, fdo_mc_root_key(&k, l4, key));
+	KUNIT_ASSERT_TRUE(test, fdo_mc_root_key(&k, l4, 20, key));
 	KUNIT_EXPECT_EQ(test, FDO_MC_ROOT_KEY_SIZE, FMAN_PCD_MC_ROOT_KEY_SIZE);
 	KUNIT_ASSERT_EQ(test, fman_pcd_mc_encode_root(r, key, 0x0800, 0x100,
 						      0x12345678200ULL, 0x140),
 			0);
 	KUNIT_EXPECT_EQ(test, r[FMAN_PCD_MC_ROOT_OPC_OFF], 0x04);
+	KUNIT_EXPECT_EQ(test, get_unaligned_be16(r + FMAN_PCD_MC_ROOT_PARAM_OFF + 4),
+			20);
 	KUNIT_EXPECT_EQ(test, r[FMAN_PCD_MC_ROOT_OPC_OFF + 4],
 			FMAN_PCD_MC_OPC_REPLICATE_PKT);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be64(r + FMAN_PCD_MC_ROOT_REPL_OFF),
@@ -199,14 +213,23 @@ static void fdo_mc_test_encode(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, FMAN_PCD_MC_ROOT_REPL_OFF % 8, 0);
 
 	memset(r, 0, FMAN_PCD_MC_REC_USED);
-	KUNIT_ASSERT_EQ(test, fman_pcd_mc_encode_member(r, &m[0], 0xabcd00000200ULL,
-							0), 0);
+	KUNIT_ASSERT_EQ(test, fman_pcd_mc_encode_member(r, &m[0], 0x100,
+							0xabcd00000200ULL, 0),
+			0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be16(r + 2), 0xabcd);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r + 4), 0x200u);
 	KUNIT_EXPECT_EQ(test, r[FMAN_PCD_MC_MEMBER_OPC_OFF],
 			FMAN_PCD_MC_OPC_INSERT_L2_HDR);
 	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r + FMAN_PCD_MC_MEMBER_ENQ_OFF + 4),
 			0x1001u);
+
+	memset(r, 0, FMAN_PCD_MC_REC_USED);
+	KUNIT_ASSERT_EQ(test, fman_pcd_mc_encode_member(r, &m[1], 0x100, 0, 0),
+			0);
+	KUNIT_EXPECT_EQ(test, r[FMAN_PCD_MC_MEMBER_OPC_OFF],
+			FMAN_PCD_MC_OPC_INSERT_VLAN_HDR);
+	KUNIT_EXPECT_EQ(test, get_unaligned_be32(r + FMAN_PCD_MC_MEMBER_PARAM_OFF + 4),
+			20u << 16 | 0x0800);
 }
 
 static struct kunit_case fdo_mc_cases[] = {

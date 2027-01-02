@@ -423,7 +423,8 @@ static u16 fdo_v6frag_slot(const struct fdo_flow_key *key)
 {
 	u32 w[8];
 
-	if (key->l3_proto != FDO_FLOW_L3_IPV6 || !key->egress_mtu ||
+	/* A tunnel insert checks the size but never fragments. */
+	if (key->l3_proto != FDO_FLOW_L3_IPV6 || !key->egress_mtu || key->tnl_type ||
 	    key->l4_proto == IPPROTO_TCP)
 		return 0;
 	get_random_once(&fdo_v6frag_seed, sizeof(fdo_v6frag_seed));

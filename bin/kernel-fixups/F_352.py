@@ -87,6 +87,77 @@ int fman_pcd_plcr_destroy_punt(struct fman_pcd *pcd, u8 port_id, u8 profile_id)
 \t\treturn -EINVAL;
 \treturn plcr_destroy(pcd, port_id, profile_id);
 }
+
+/*
+ * Change the rates and bursts of a live punt profile. Only those words and the
+ * bucket levels are selected, so the NIAs and the colour counters stay. The
+ * policer applies a selected-word write atomically under traffic, and changed
+ * parameters need full buckets (RM 5.11.5.1.3, 5.11.6.2).
+ */
+int fman_pcd_plcr_update_punt(struct fman_pcd *pcd, u8 port_id, u8 profile_id,
+\t\t\t      const struct fman_pcd_plcr_hw_profile *hw)
+{
+\tstruct fman_pcd_plcr_profile *p;
+\tstruct plcr_profile_regs r;
+\tstruct mutex *pcd_lock;
+\tvoid __iomem *fmpl;
+\tunsigned long flags;
+\tint err;
+
+\tif (!pcd || !hw || !hw->trtcm || !hw->pkt_mode || !hw->no_pmr ||
+\t    hw->color_aware || hw->drop_yellow || !hw->cir_bps || !hw->cbs_bytes ||
+\t    !hw->pbs_bytes || !plcr_profile_id_reserved(profile_id))
+\t\treturn -EINVAL;
+\tif (hw->pir_bps < hw->cir_bps || hw->pir_bps > FMAN_PLCR_MAX_PKT_RATE ||
+\t    hw->cbs_bytes > FMAN_PLCR_MAX_PKT_BURST ||
+\t    hw->pbs_bytes > FMAN_PLCR_MAX_PKT_BURST)
+\t\treturn -ERANGE;
+\tplcr_build_profile(hw, &r);
+\tfmpl = plcr_fmpl_base(pcd);
+
+\tpcd_lock = fman_pcd_get_lock(pcd);
+\tmutex_lock(pcd_lock);
+\tp = plcr_find_locked(pcd, port_id, profile_id);
+\tif (!p || p->uncertain) {
+\t\terr = p ? -EUCLEAN : -ENOENT;
+\t\tgoto out;
+\t}
+
+\tspin_lock_irqsave(&plcr_hw_lock, flags);
+\tif (plcr_wait_par(fmpl)) {
+\t\terr = -EBUSY;
+\t\tgoto unlock;
+\t}
+\tiowrite32be(r.pemode, fmpl + FMAN_PLCR_PE_PEMODE);
+\tiowrite32be(r.pecir, fmpl + FMAN_PLCR_PE_PECIR);
+\tiowrite32be(r.pecbs, fmpl + FMAN_PLCR_PE_PECBS);
+\tiowrite32be(r.pepepir_eir, fmpl + FMAN_PLCR_PE_PEPEPIR_EIR);
+\tiowrite32be(r.pepbs_ebs, fmpl + FMAN_PLCR_PE_PEPBS_EBS);
+\tiowrite32be(r.pects, fmpl + FMAN_PLCR_PE_PECTS);
+\tiowrite32be(r.pepts_ets, fmpl + FMAN_PLCR_PE_PEPTS_ETS);
+\terr = plcr_write_par(fmpl, FMAN_PLCR_PAR_GO |
+\t\t\t     ((u32)profile_id << FMAN_PLCR_PAR_PNUM_SHIFT) |
+\t\t\t     FMAN_PLCR_PAR_PWSEL_RATES);
+\tif (!err)
+\t\terr = plcr_read_par(fmpl, profile_id, FMAN_PLCR_PAR_PWSEL_MASK);
+\tif (!err && (ioread32be(fmpl + FMAN_PLCR_PE_PEMODE) != r.pemode ||
+\t\t     ioread32be(fmpl + FMAN_PLCR_PE_PECIR) != r.pecir ||
+\t\t     ioread32be(fmpl + FMAN_PLCR_PE_PECBS) != r.pecbs ||
+\t\t     ioread32be(fmpl + FMAN_PLCR_PE_PEPEPIR_EIR) != r.pepepir_eir ||
+\t\t     ioread32be(fmpl + FMAN_PLCR_PE_PEPBS_EBS) != r.pepbs_ebs))
+\t\terr = -EIO;
+\tif (err) {
+\t\tp->uncertain = true;
+\t\tpr_err_ratelimited("fman_pcd: PLCR profile %u rate update unverified (%d)\\n",
+\t\t\t\t   profile_id, err);
+\t\terr = -EUCLEAN;
+\t}
+unlock:
+\tspin_unlock_irqrestore(&plcr_hw_lock, flags);
+out:
+\tmutex_unlock(pcd_lock);
+\treturn err;
+}
 """
 
 PCD_HELPERS = """
@@ -174,6 +245,32 @@ int fman_pcd_fe_punt_read_counters(struct fman *fm, u8 port_id, u8 *profile_id,
 \treturn err;
 }
 EXPORT_SYMBOL_GPL(fman_pcd_fe_punt_read_counters);
+
+int fman_pcd_fe_punt_set_rate(struct fman *fm, u8 port_id,
+\t\t\t      const struct fman_pcd_plcr_hw_profile *punt)
+{
+\tstruct fman_pcd_fe_port *fp;
+\tstruct fman_pcd *pcd;
+\tint err = -ENOENT;
+
+\tif (!fm || !punt)
+\t\treturn -EINVAL;
+\tpcd = fman_get_pcd(fm);
+\tif (!pcd)
+\t\treturn -ENXIO;
+\tmutex_lock(&pcd->fe_lock);
+\tfp = fman_pcd_fe_port_find(pcd, port_id);
+\tif (fp && fp->miss_plcr_profile_id) {
+\t\tif (test_bit(port_id, pcd->fe_port_faulted))
+\t\t\terr = -ESHUTDOWN;
+\t\telse
+\t\t\terr = fman_pcd_plcr_update_punt(pcd, port_id,
+\t\t\t\t\t\t\tfp->miss_plcr_profile_id, punt);
+\t}
+\tmutex_unlock(&pcd->fe_lock);
+\treturn err;
+}
+EXPORT_SYMBOL_GPL(fman_pcd_fe_punt_set_rate);
 """
 
 PCD_ENGAGE = """
@@ -229,6 +326,10 @@ def apply(root: Path) -> None:
 
     edits = {
         PLCR: (
+            ("#define FMAN_PLCR_PAR_POLL_COUNT",
+             ("/* words 0 and 4-7 (mode, rates, bursts), 9 and 10 (bucket levels) */\n"
+             "#define FMAN_PLCR_PAR_PWSEL_RATES\t0x00008F60u\n"
+             "#define FMAN_PLCR_PAR_POLL_COUNT"), "select the rate words"),
             (PLCR_INSTALL_SIG, PLCR_RESERVED + """
 /* F-352: generic PLCR APIs cannot mutate reserved punt profiles. */
 static int __fman_pcd_plcr_install(struct fman_pcd *pcd, u8 port_id, u8 profile_id,
@@ -321,6 +422,8 @@ static int __fman_pcd_plcr_install(struct fman_pcd *pcd, u8 port_id, u8 profile_
              "\t\t\t\t  const struct fman_pcd_plcr_hw_profile *punt);\n"
              "int fman_pcd_fe_punt_read_counters(struct fman *fm, u8 port_id, u8 *profile_id,\n"
              "\t\t\t\t  u32 *green, u32 *yellow, u32 *red);\n"
+             "int fman_pcd_fe_punt_set_rate(struct fman *fm, u8 port_id,\n"
+             "\t\t\t      const struct fman_pcd_plcr_hw_profile *punt);\n"
              "int fman_pcd_fe_disengage(struct fman *fm, u8 hw_port_id);"), "publish FE-only APIs"),
         ),
         INTERNAL: (
@@ -330,6 +433,8 @@ struct fman_pcd_plcr_hw_profile;
 
 int fman_pcd_plcr_alloc_punt(struct fman_pcd *pcd, u8 port_id,
 \t\t\t   const struct fman_pcd_plcr_hw_profile *hw, u8 *id);
+int fman_pcd_plcr_update_punt(struct fman_pcd *pcd, u8 port_id, u8 profile_id,
+\t\t\t      const struct fman_pcd_plcr_hw_profile *hw);
 int fman_pcd_plcr_destroy_punt(struct fman_pcd *pcd, u8 port_id, u8 profile_id);
 int fman_pcd_fe_prepare_punt(struct fman_pcd *pcd, u8 port_id, u32 node_off,
 \t\t\t    u8 rss_sid,

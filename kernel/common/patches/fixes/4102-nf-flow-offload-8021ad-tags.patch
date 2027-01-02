@@ -1,0 +1,49 @@
+From: VyOS LS1046A maintainers <ask20@vyos-ls1046a-build>
+Subject: [PATCH] netfilter: flowtable: give the driver 802.1ad tags
+
+nf_flow_rule_route_common() translates only 802.1Q tags. For a flow that
+leaves with an 802.1ad tag it fills no action, and an empty entry reads as
+FLOW_ACTION_ACCEPT. The driver is never told about the outer tag, so the
+hardware sends the packets without it, into the wrong VLAN. The same flow in
+software is right. For ingress the 802.1ad tag is missing among the pops, so
+a driver takes a two-tag flow for a one-tag flow.
+
+Pass the tags with their protocol, which a driver has to check anyway, and
+refuse the rule for an encapsulation that has no action.
+---
+ net/netfilter/nf_flow_table_offload.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -965,11 +965,13 @@ nf_flow_rule_route_common(struct net *ne
+ 		if (tuple->in_vlan_ingress & BIT(i))
+ 			continue;
+ 
+-		if (tuple->encap[i].proto == htons(ETH_P_8021Q)) {
++		if (tuple->encap[i].proto == htons(ETH_P_8021Q) ||
++		    tuple->encap[i].proto == htons(ETH_P_8021AD)) {
+ 			entry = flow_action_entry_next(flow_rule);
+ 			if (!entry)
+ 				return -1;
+ 			entry->id = FLOW_ACTION_VLAN_POP;
++			entry->vlan.proto = tuple->encap[i].proto;
+ 		}
+ 	}
+ 
+@@ -1008,10 +1010,14 @@ nf_flow_rule_route_common(struct net *ne
+ 			entry->pppoe.sid = other_tuple->encap[i].id;
+ 			break;
+ 		case htons(ETH_P_8021Q):
++		case htons(ETH_P_8021AD):
+ 			entry->id = FLOW_ACTION_VLAN_PUSH;
+ 			entry->vlan.vid = other_tuple->encap[i].id;
+ 			entry->vlan.proto = other_tuple->encap[i].proto;
+ 			break;
++		default:
++			/* An empty entry would read as FLOW_ACTION_ACCEPT. */
++			return -1;
+ 		}
+ 	}
+ 

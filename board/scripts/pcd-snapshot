@@ -90,6 +90,7 @@ NUM_SCHEMES = 32
 # RX BMI port config window (per-port page = BMI_COMMON + P*0x1000).
 # We snapshot 0x00..0x7c (config); the +0x200.. counters are read-volatile.
 BMI_CFG_WORDS = 0x20           # 32 words (0x00..0x7c)
+BMI_REBM = 0x1c                # external buffer margins; F-308 moves the start margin
 BMI_RFPNE = 0x28               # next-engine (RSS-KeyGen at S0 / PRE_CC at S1)
 BMI_RCCB = 0x34                # CC-root MURAM base
 # RX BMI port ids on the LS1046A board: 6x1G (0x08..0x0d) + 2x10G (0x10,0x11).
@@ -318,6 +319,12 @@ def _scheme_tag(modeword):
     return "EN %s%s" % (eng, plcr)
 
 
+def rebm_align_only(a, b):
+    """True when FMBM_REBM differs only by the 256/260 start margin that fdo.ko picks (fdo_align.c)."""
+    a, b = int(a, 16), int(b, 16)
+    return (a & 0xfe00ffff) == (b & 0xfe00ffff) and {(a >> 16) & 0x1ff, (b >> 16) & 0x1ff} <= {256, 260}
+
+
 def diff(old, new):
     """Compare two snapshots. Returns list of (severity, message). Volatile
     fields (KG tpc, MURAM high-water) are reported as notes, never failures."""
@@ -362,6 +369,10 @@ def diff(old, new):
             for i, (a, b) in enumerate(zip(ow, nw)):
                 if a != b:
                     off = 4 * i
+                    if off == BMI_REBM and rebm_align_only(a, b):
+                        deltas.append(("note", "BMI port[%s] fmbm_rebm: %s -> %s (adaptive alignment)"
+                                       % (pid, a, b)))
+                        continue
                     if off == BMI_RFPNE:
                         lbl = "fmbm_rfpne(next-engine)"
                     elif off == BMI_RCCB:

@@ -1,0 +1,25 @@
+From: VyOS LS1046A maintainers <ask20@vyos-ls1046a-build>
+Subject: [PATCH] netfilter: conntrack: room for the TCP segment size
+
+fdo.ko records the MSS option of each SYN it sees leave, after any clamping
+(fdo_mss.c). It offloads a flow into a tunnel or an SA only when its segments
+fit, because the hardware loses an oversize IPv6 packet without sending
+Packet Too Big.
+
+The field takes the two bytes of padding at the end of the per-direction
+state, so no structure changes its size. Conntrack itself does not use it.
+---
+ include/linux/netfilter/nf_conntrack_tcp.h | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/linux/netfilter/nf_conntrack_tcp.h b/include/linux/netfilter/nf_conntrack_tcp.h
+--- a/include/linux/netfilter/nf_conntrack_tcp.h
++++ b/include/linux/netfilter/nf_conntrack_tcp.h
+@@ -12,6 +12,7 @@ struct ip_ct_tcp_state {
+ 	u_int32_t	td_maxack;	/* max of ack */
+ 	u_int8_t	td_scale;	/* window scale factor */
+ 	u_int8_t	flags;		/* per direction options */
++	u_int16_t	td_mss;		/* MSS this side advertised, 0 unknown */
+ };
+ 
+ struct ip_ct_tcp {

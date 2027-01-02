@@ -131,6 +131,7 @@ struct fdo_bridge_cand {
 
 static struct work_struct fdo_bridge_work;
 static struct delayed_work fdo_bridge_age_work;
+static struct delayed_work fdo_bridge_mc_work;
 static bool fdo_bridge_ready;
 static bool fdo_bridge_vlan_paused;
 
@@ -304,8 +305,11 @@ EXPORT_SYMBOL_GPL(fdo_bridge_fe_action);
 
 void fdo_bridge_kick(void)
 {
-	if (READ_ONCE(fdo_bridge_ready))
+	if (READ_ONCE(fdo_bridge_ready)) {
 		queue_work(fdo_ctrl_wq, &fdo_bridge_work);
+		if (fdo_mc_enabled())
+			mod_delayed_work(fdo_ctrl_wq, &fdo_bridge_mc_work, 0);
+	}
 }
 
 /* D1 / G5b: in mixed-profile IRB mode (default), bridge members keep ROUTED on
@@ -473,8 +477,8 @@ static bool fdo_bridge_dev_offloaded(struct net_device *dev, u8 fam)
 }
 
 /* @dev is a usable, L2_DA-engaged member of @br; returns its port id. */
-static bool fdo_bridge_member_ok(struct net_device *dev,
-				 struct net_device *br, u8 *port)
+bool fdo_bridge_member_ok(struct net_device *dev, struct net_device *br,
+			  u8 *port)
 {
 	return READ_ONCE(fdo_bridge_ready) && netif_is_bridge_port(dev) &&
 	       netdev_master_upper_dev_get(dev) == br &&
@@ -493,8 +497,8 @@ static bool fdo_bridge_user_mac(const u8 *addr)
  * or @in's PVID when untagged; false if unsupported (802.1ad, priority
  * tag, no PVID). rtnl held.
  */
-static bool fdo_bridge_vid(struct net_device *br, struct net_device *in,
-			   u16 tci, u16 *vid)
+bool fdo_bridge_vid(struct net_device *br, struct net_device *in, u16 tci,
+		    u16 *vid)
 {
 	u16 pvid = 0, proto;
 
@@ -512,8 +516,8 @@ static bool fdo_bridge_vid(struct net_device *br, struct net_device *in,
 /* On a VLAN-filtering bridge: is @in still a member of VLAN @vid (the PVID
  * already is for an untagged record) and @out too? @out_tagged: @out sends
  * @vid tagged. */
-static bool fdo_bridge_vlan_ok(struct net_device *in, struct net_device *out,
-			       u16 vid, u16 tci, bool *out_tagged)
+bool fdo_bridge_vlan_ok(struct net_device *in, struct net_device *out,
+			u16 vid, u16 tci, bool *out_tagged)
 {
 	struct bridge_vlan_info info;
 
@@ -638,6 +642,77 @@ static bool fdo_bridge_nf_filtered(void)
 }
 
 /*
+ * Reject only a VLAN vif stacked directly on @in (eth4.<vid>):
+ * __vlan_find_dev_deep_rcu() falls back to the bridge master and would match
+ * an IRB SVI (br0.<vid>), blocking tagged L2 bridging whenever an SVI exists
+ * for that VLAN.
+ */
+bool fdo_bridge_in_has_vif(struct net_device *in, u16 tci)
+{
+	struct net_device *v;
+	bool vif;
+
+	if (!tci)
+		return false;
+	rcu_read_lock();
+	v = __vlan_find_dev_deep_rcu(in, htons(ETH_P_8021Q),
+				     tci & VLAN_VID_MASK);
+	if (!v)
+		v = __vlan_find_dev_deep_rcu(in, htons(ETH_P_8021AD),
+					     tci & VLAN_VID_MASK);
+	vif = v && vlan_dev_real_dev(v) == in;
+	rcu_read_unlock();
+	return vif;
+}
+
+/* What a multicast root needs of the bridge before its group is looked at. */
+bool fdo_bridge_mc_base_ok(struct net_device *br, struct net_device *in,
+			   u8 fam, u8 *iport)
+{
+	return fdo_hw_bridge_offload_armed() && !fdo_bridge_vlan_paused &&
+	       !fdo_bridge_nf_filtered() &&
+	       fdo_bridge_member_ok(in, br, iport) &&
+	       fdo_bridge_dev_offloaded(br, fam);
+}
+
+/* Any context. The five-second poll uses the same work. */
+void fdo_bridge_mc_kick(unsigned long delay)
+{
+	if (READ_ONCE(fdo_bridge_ready))
+		fdo_kick_delayed_work(fdo_ctrl_wq, &fdo_bridge_mc_work, delay);
+}
+
+/*
+ * Policy revocation: no bridged root and no verdict learnt before it may
+ * survive. A root that cannot be deleted keeps the revocation unresolved.
+ */
+int fdo_bridge_mc_revoke(void)
+{
+	int rc;
+
+	rtnl_lock();
+	mutex_lock(&fdo_bridge_lock);
+	fdo_bridge_mc_unlearn();
+	rc = fdo_bridge_mc_withdraw(0xff, 0, false);
+	mutex_unlock(&fdo_bridge_lock);
+	rtnl_unlock();
+	if (rc)
+		fdo_bridge_mc_kick(FDO_BRIDGE_AGE_PERIOD);
+	return rc;
+}
+
+static void fdo_bridge_mc_work_fn(struct work_struct *w)
+{
+	rtnl_lock();
+	mutex_lock(&fdo_bridge_lock);
+	if (fdo_bridge_mc_reconcile())	/* a no-op if already kicked */
+		queue_delayed_work(fdo_ctrl_wq, &fdo_bridge_mc_work,
+				   FDO_BRIDGE_AGE_PERIOD);
+	mutex_unlock(&fdo_bridge_lock);
+	rtnl_unlock();
+}
+
+/*
  * Would a record with @key (in -> out, bridge VLAN @vid) be correct now?
  * Fills the ingress port, the egress FQ and the action (what the bridge
  * does to the tag). rtnl held.
@@ -655,7 +730,6 @@ static bool fdo_bridge_flow_ok(int br_ifindex, int in_ifindex, int out_ifindex,
 		 (et == ETH_P_IPV6) ? FDO_FAM_V6 :
 		 (FDO_FAM_V4 | FDO_FAM_V6);
 	bool out_tagged = tci;
-	bool vif = false;
 	u8 eport;
 
 	if (!READ_ONCE(fdo_bridge_ready) || !fdo_hw_bridge_offload_armed() ||
@@ -677,23 +751,7 @@ static bool fdo_bridge_flow_ok(int br_ifindex, int in_ifindex, int out_ifindex,
 		return false;
 	if (*act == FDO_BRIDGE_ACT_PUSH && !fdo_vlan_push_only_enabled())
 		return false;
-	if (tci) {
-		struct net_device *v;
-
-		/* Reject only a VLAN vif stacked directly on @in (eth4.<vid>);
-		 * __vlan_find_dev_deep_rcu() falls back to the bridge master
-		 * and would match an IRB SVI (br0.<vid>), blocking tagged L2
-		 * bridging whenever an SVI exists for that VLAN. */
-		rcu_read_lock();
-		v = __vlan_find_dev_deep_rcu(in, htons(ETH_P_8021Q),
-					     tci & VLAN_VID_MASK);
-		if (!v)
-			v = __vlan_find_dev_deep_rcu(in, htons(ETH_P_8021AD),
-						     tci & VLAN_VID_MASK);
-		vif = v && vlan_dev_real_dev(v) == in;
-		rcu_read_unlock();
-	}
-	return !vif &&
+	return !fdo_bridge_in_has_vif(in, tci) &&
 	       br_fdb_find_port(br, key + FDO_BRIDGE_K_DA, vid) == out &&
 	       br_fdb_find_port(br, key + FDO_BRIDGE_K_SA, vid) == in;
 }
@@ -886,6 +944,8 @@ static int fdo_bridge_flush(bool vlan_only)
 		if (rc)
 			break;
 	}
+	if (!rc)
+		rc = fdo_bridge_mc_withdraw(0xff, 0, vlan_only);
 out:
 	mutex_unlock(&fdo_bridge_lock);
 	rtnl_unlock();
@@ -1151,6 +1211,7 @@ void fdo_bridge_forget_port(u8 hw_port_id)
 	list_for_each_entry(r, &fdo_bridge_recs, node)
 		if (r->port == hw_port_id && !r->unsettled)
 			r->dead = true;
+	fdo_bridge_mc_forget(hw_port_id);
 	mutex_unlock(&fdo_bridge_lock);
 	fdo_bridge_kick();
 }
@@ -1182,9 +1243,17 @@ static unsigned int fdo_bridge_hook(void *priv, struct sk_buff *skb,
 	if (!fdo_hw_bridge_offload_armed() ||
 	    fdo_skb_has_nf_bridge(skb) ||
 	    !fdo_bridge_ethertype_ok(ntohs(eth->h_proto)) ||
-	    !is_valid_ether_addr(eth->h_dest) ||
 	    !is_valid_ether_addr(eth->h_source) ||
-	    fdo_hw_dev_port(state->in, &port) || !fdo_hw_port_is_l2(port) ||
+	    fdo_hw_dev_port(state->in, &port) || !fdo_hw_port_is_l2(port))
+		return NF_ACCEPT;
+	/* Before @out is checked: a copy to any other port must count too. */
+	if (is_multicast_ether_addr(eth->h_dest)) {
+		if (eth->h_proto == htons(ETH_P_IP) ||
+		    eth->h_proto == htons(ETH_P_IPV6))
+			fdo_bridge_mc_learn(skb, state->in, state->out, tci);
+		return NF_ACCEPT;
+	}
+	if (!is_valid_ether_addr(eth->h_dest) ||
 	    fdo_hw_dev_port(state->out, &port) || !fdo_hw_port_is_l2(port))
 		return NF_ACCEPT;
 
@@ -1261,11 +1330,16 @@ static int fdo_bridge_blocking_notifier(struct notifier_block *nb,
 	switch (event) {
 	case SWITCHDEV_PORT_ATTR_SET:
 		switch (attr->attr->id) {
+		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
+		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
+			fdo_flow_bridge_vlan_change(attr->info.dev);
+			fallthrough;
 		case SWITCHDEV_ATTR_ID_PORT_STP_STATE:
 		case SWITCHDEV_ATTR_ID_PORT_PRE_BRIDGE_FLAGS:
 		case SWITCHDEV_ATTR_ID_PORT_BRIDGE_FLAGS:
-		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_FILTERING:
-		case SWITCHDEV_ATTR_ID_BRIDGE_VLAN_PROTOCOL:
+		case SWITCHDEV_ATTR_ID_PORT_MROUTER:
+		case SWITCHDEV_ATTR_ID_BRIDGE_MROUTER:
+		case SWITCHDEV_ATTR_ID_BRIDGE_MC_DISABLED:
 			fdo_bridge_kick();
 			break;
 		default:
@@ -1274,8 +1348,14 @@ static int fdo_bridge_blocking_notifier(struct notifier_block *nb,
 		break;
 	case SWITCHDEV_PORT_OBJ_ADD:
 	case SWITCHDEV_PORT_OBJ_DEL:
-		if (obj->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN)
+		if (obj->obj->id == SWITCHDEV_OBJ_ID_PORT_VLAN) {
+			fdo_flow_bridge_vlan_change(obj->info.dev);
 			fdo_bridge_kick();
+		} else if (fdo_mc_enabled() &&
+			 (obj->obj->id == SWITCHDEV_OBJ_ID_PORT_MDB ||
+			  obj->obj->id == SWITCHDEV_OBJ_ID_HOST_MDB)) {
+			fdo_bridge_mc_kick(0);
+		}
 		break;
 	default:
 		break;
@@ -1322,6 +1402,8 @@ int fdo_bridge_dev_quiesce(u8 hw_port_id, int ifindex)
 		if (rc)
 			break;
 	}
+	if (!rc)
+		rc = fdo_bridge_mc_withdraw(hw_port_id, ifindex, false);
 out:
 	mutex_unlock(&fdo_bridge_lock);
 	return rc;
@@ -1569,6 +1651,7 @@ int fdo_bridge_init(void)
 
 	INIT_WORK(&fdo_bridge_work, fdo_bridge_work_fn);
 	INIT_DELAYED_WORK(&fdo_bridge_age_work, fdo_bridge_age_fn);
+	INIT_DELAYED_WORK(&fdo_bridge_mc_work, fdo_bridge_mc_work_fn);
 	WRITE_ONCE(fdo_bridge_ready, true);
 
 	rc = register_switchdev_notifier(&fdo_bridge_fdb_nb);
@@ -1616,6 +1699,7 @@ err:
 	WRITE_ONCE(fdo_bridge_ready, false);
 	cancel_work_sync(&fdo_bridge_work);
 	cancel_delayed_work_sync(&fdo_bridge_age_work);
+	cancel_delayed_work_sync(&fdo_bridge_mc_work);
 	return rc;
 }
 
@@ -1644,6 +1728,7 @@ void fdo_bridge_exit(void)
 	WRITE_ONCE(fdo_bridge_ready, false);
 	cancel_work_sync(&fdo_bridge_work);
 	cancel_delayed_work_sync(&fdo_bridge_age_work);
+	cancel_delayed_work_sync(&fdo_bridge_mc_work);
 
 	/* Hand every taken-over entry back; records go with the port tables
 	 * when fdo_hw tears the ports down. */
@@ -1653,6 +1738,8 @@ void fdo_bridge_exit(void)
 		r->dead = true;
 		fdo_bridge_rec_del(r);
 	}
+	fdo_bridge_mc_forget(0xff);
+	fdo_bridge_mc_reconcile();
 	fdo_bridge_n_cand = 0;
 	mutex_unlock(&fdo_bridge_lock);
 	rtnl_unlock();
