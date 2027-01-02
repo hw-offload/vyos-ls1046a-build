@@ -5,25 +5,21 @@
 ### Priority Tier 1 — Vendor Parity and Core Kernel/Dataplane Gaps
 
 1. **W3-3 (G11, Parity P5): Tunnel offload**
-   - Encap (`fdo.tunnel_offload`, default off) is board-proven on both channels for B2 (record), B5 (revocation) and B6 (7.4 software path). B1 is shown only by hardware hits; B3 cannot run because nothing in the driver sets bit 27.
-   - **B4 (oversize)** passes on both channels (images `2026.12.31-0505`) since a flow is refused unless the tunnel and the underlay can carry what the port's MAC admits. Tunnels over a 1500 B underlay therefore stay in software.
-   - **Follow-up:** `F-262` host pass for oversize 6in4, so that encap can be offloaded over a 1500 B underlay. Not proven on the board. 4in6 has no host pass.
-   - **Follow-up (D2):** Tunnel decap (`0x19 REMOVE_FIRST_IP_HDR` + soft-parser `0x29/0x04` hooks at >= 0x280). Not written.
-2. **W3-7 (Parity P2): Devlink trap policer registration and control**
-   - The punt path (MISS→PLCR→RSS, per-port isolation, 20 release and re-arm cycles) passed on both routers from a cold boot with the lab option `punt_rate_validate`. `punt_rate_enable` stays locked.
-   - **Open:** at the default rates, starting 10G TCP flows lose packets to the policer before they are offloaded, and PBS is already at its maximum. Settle the rate policy first, and re-check F-329 and F-344 with the policer armed.
-   - Then wire punt policer 1 into `devlink trap policer`; it exposes only SEC policer 2 today.
+   - 6in4 and 4in6 encap and decap (`fdo.tunnel_offload`, default on) run in hardware over plain, VLAN and PPPoE-over-VLAN underlays and plain and VLAN-tagged bridges on both channels, and over untagged PPPoE on `rolling`. A moved underlay route and a lost PPPoE session withdraw the records, and the flow returns to hardware.
+   - **Known limit:** the strip classes take every 6in4 and 4in6 frame of their port. Once a bridge member has terminated a tunnel, other tunnels that are only bridged in through that member are forwarded in software (about 2.1 Gbit/s, no loss) until the port is disengaged.
+   - **Follow-up:** `F-262` host pass for oversize 6in4, so that encap can be offloaded over a 1500 B underlay. 4in6 has no host pass.
+   - **Fact to keep (`F_367.py`, both channels):** the FMan parses only the first 160 bytes of a received frame: 256 minus the 96-byte margin (`FMBM_RIM`, `FMBM_RPSO`) that VLAN push needs and the vendor also sets; do not shrink it. Frames whose headers end beyond that, for example after 104 bytes of IPv6 destination options (96 with a VLAN tag), arrive on the RX error queue. `dpaa_eth` receives them in software and counts them as `rx parse limit recovered`. Passed on both routers with 0 to 504 bytes of options, engaged and disengaged.
+2. **W3-7 (Parity P2): Punt policer default**
+   - `F-352`/`F-364` with devlink control are proven on both routers, opt-in with `fdo.punt_rate_enable=1`. Decide on default-on: PIR also caps software forwarding per ingress port at about 2.3 Gbit/s at 1500 bytes.
 3. **W3-5 (Parity P6): Multicast offload**
-   - Routed MFC (`F_355.py`) and bridged MDB (`PORT_MDB`/`HOST_MDB` in `fdo_mc.c`) are both coded behind `fdo.mc_offload` (default off). IPv4 hardware replication passed on DUT1 (`rolling`, cold boot): one exact copy per port, no CPU packets.
-   - **Fixed, board test pending (`fixes/188`, `rolling` only):** in shipped `rolling` images, independent of the offload, software-forwarded multicast never left the router. `ipmr_forward_finish()` and `ip6mr_forward2_finish()` do not clear the receive timestamp as unicast forwarding does, and `fq` drops the packet (`FQ_HORIZON_LIMIT`). `trixie` (7.4) is not affected for IPv4.
-   - **Fixed, board test pending:** IPv6 groups were always refused: `fdo_mc_mfc_event()` and `fdo_mc_vif_event()` compared the table with `RT_TABLE_DEFAULT` (253), but ip6mr uses `RT6_TABLE_DFLT` (254).
-   - **Fixed, board test pending:** `ip link set <port> down` did not remove the port from a live group: `netif_oper_up()` still reads up at `NETDEV_DOWN` and no later event follows. `netif_running()` is now checked too.
-   - Remaining proofs: `specs/w3-5-multicast-replicate-spec.md` A11.
+   - Routed and bridged groups run in hardware on both channels (`fdo.mc_offload`, default on). Exact on both channels with 8 members; the MFC counters match the delivered packets and bytes, and a host join on an egress port withdraws the root.
+   - `fixes/188` is not in a published image: in shipped `rolling` images software-forwarded multicast never leaves the router. Neither is `fixes/4103`: on 6.18 the flowtable loses about 3% of routed UDP to a host the bridge has no FDB entry for.
+   - Not tested: module unload with live groups (unloading is refused while a root is installed).
 4. **W1-8 (Parity P4) and IPsec §2g VTI steering**
    - Outbound VTI (`fdo.ipsec_vti`, default off) is board-proven on both channels with manual keys: IPv4 UDP and TCP, rekey without loss, no cleartext after SA removal. A VTI and forced NAT-T set up through VyOS (strongSwan) pass between the routers with `fdo.ipsec_vti` off. Still open: the same VTI with it on.
    - Inbound VTI steering is not written.
    - Inbound steering for tunnels configured through VyOS (`fdo.ipsec_in_mixed`) is on by default, and `vyos-1x-071` raises the default replay window from 32 to 128. Images with both defaults pass on both routers: a VyOS policy tunnel uses window 128 and carries traffic both ways on the hardware path without loss, an explicit `replay-window` still wins, and a VTI tunnel works. VTI inbound stays on the CPUs (`plans/FDO-IPSEC-OFFLOAD-PLAN.md`).
-   - `specs/w1-8-esp-transport-spec.md` refuses IPv4 options/IPv6 extension headers until DPOVRD per-frame header-length PDBs (K2) are built. K1, K3 (windows 32 and 64) and K5 pass on both routers.
+   - ESP transport (`fdo.ipsec_transport`, default on) passes K1, K2, K3 (windows 32 and 64) and K5 on both routers.
    - Outbound IPsec with inner or outer IPv6 stays in software unless the tunnel route MTU covers what the LAN MAC admits, so oversize packets get a Packet Too Big (`plans/FDO-IPSEC-OFFLOAD-PLAN.md`). Passed on both routers. Offload over a 1500 B WAN needs a host pass for oversize IPv6. Inbound flows stay in software when a decrypted packet could exceed the LAN MTU, counting the 1508 B the WAN MAC admits at any smaller MTU (passed on the board at 1500/1500, 1400/1400 and 1400/1500). In a policy tunnel the peer drops the resulting IPv4 "need to frag", because it is sent outside the tunnel (`XfrmInTmplMismatch`); the same happens with inbound steering off.
 
 ### Priority Tier 2 — VPP 26.10, Kernel/Build Hygiene, and Linux 7.4 Userland
@@ -35,7 +31,7 @@
    - Patch `bgpd.frr.j2` auto-route-target for FRR 10.8 (N3).
    - Rebase strongSwan 6.1.0 DMVPN (N2).
    - Verify jool/nat-rtsp/accel-ppp-ng on 7.4 (N4).
-   - **Defect, open:** each packet that a hardware drop rule (nft or tc) discards is enqueued to FQID 0 and raises one QMan error interrupt. `F-363` rate-limits its log lines. No buffers are lost. VyOS does not create such rules. A fix needs a drop action without an enqueue (T-FR-X3); do not flood-test it.
+   - Hardware drop rules (nft, tc, ethtool) raised one QMan error interrupt per packet, because the record enqueued to FQID 0. `F-368` sends them to one shared parked queue with a 0-byte tail drop. Passed on DUT1 from a cold boot: a `tc` and an `ethtool` rule each dropped 40 of 40 packets with no error interrupt (40 before). Not yet run on `trixie` hardware. Do not flood-test drop rules.
 7. **Flow Scaling** (`plans/FDO-FLOW-SCALING-PLAN.md`)
    - S6 byte threshold (`hardware-offload-min-bytes`) is board-proven on both channels. Narrowing `fdo_flow_lifecycle_lock` (S4) is rejected: re-profiled, not worth its risk.
    - S5 last-MAC cache is board-proven on both channels: 20 events with an unchanged MAC cause no flow walk, a changed MAC causes one.
@@ -73,8 +69,8 @@ Some remaining items are implemented but still need the stated build, host, or c
 |---|---|
 | **Dec 28–29 implementations** | Tailscale backend kernel + `ts_acl` + opt-in WGFP on both channels; F-359 WGFP INPUT address-group block (<2 s); NAT-T with a strongSwan peer (F-343 is board-proven with manual keys). |
 | **Dec 30–31 kernel/FDO work** | outbound VTI steering (`fdo.ipsec_vti=1`) with strongSwan SAs; F-361 lab-only HC SYNC failure injection for W4-3 same-boot orphan readmit. |
-| **Default-off parity and Wave 3 silicon** | W1-8 (`ipsec_transport=1`, K2 only); W3-5 (`fdo.mc_offload=1`, after the board test of the three fixes above); W4-2/W4-3 (F-356 `fe_port_recover=1` + `fe_orphan_readmit` §8); W3-1 (F-354 DSCP→PCP map §3.5); W3-2b (0x88A8 802.1ad after W3-2a); W2-3 → W3-4 (`bridge_pppoe_session=1`). |
-| **Already-coded Tier 1 probes and ops** | T-FR-X2 (F-357 0x51/0x52 NAT64 1-flow probe via `bin/fdo-natpt-probe.py`); T-FR-X3 (F-351 nft ingress flags offload drop + shared table); T-FR-X4/X5 live CLI + F-353 `dpaa_counters`; P0-4 9k RX FIFO 80 vs 112 KiB A/B (0179); P0-6 `kunit=true` SA/FQ fault injection; W2-5 A11 fragment battery. |
+| **Default-off parity and Wave 3 silicon** | W3-1 (F-354 DSCP→PCP map §3.5); W3-2b (two-tag and 0x88A8 ingress; the routed push is done); W2-3 → W3-4 (`bridge_pppoe_session=1`). |
+| **Already-coded Tier 1 probes and ops** | T-FR-X2 (F-357 0x51/0x52 NAT64 1-flow probe via `bin/fdo-natpt-probe.py`); T-FR-X3 (F-351 nft ingress flags offload + shared table); T-FR-X4/X5 live CLI + F-353 `dpaa_counters`; P0-4 9k RX FIFO 80 vs 112 KiB A/B (0179); P0-6 `kunit=true` SA/FQ fault injection; W2-5 A11 fragment battery. |
 | **Qualification, defects, and benchmarks** | T9806 DNS RPZ dual-channel qualification (`plans/DNS-FORWARDING-FILTERING-PLAN.md` D0–D4); T-OA-D4 >=60 cold-boot post-F-338 WGFP spread cycles with `sercap.py` (plus Nov 10 2-tunnel bidir single-stream black hole & intermittent GPY115C eth1 BMCR=0x71c0 loopback loss); T-FR-PQ1–PQ4 external PQ interop; #54 ASF-10G-T copper SFP+ & fresh USB-to-eMMC install; TX-5 WGFP delta A/B & TX-8 bidirectional channel switch; parity/soak evidence (W2-1 10k PPPoE, W2-2 B7b, W4-1 24 h soak); and 372 pending rows in `perf/full-retest-manifest.csv` (unblocked after the Dec 25 pppd 2.5.5 rig fix). |
 
 ## Recommended Build and Test Sequence
@@ -88,7 +84,7 @@ Some remaining items are implemented but still need the stated build, host, or c
    - VyOS strongSwan tunnel between the routers: policy mode and forced NAT-T pass on both. VTI failed on `trixie`, because Debian 13 restricts the strongSwan service and the up/down hook crashed; fixed (`vyos-1x-068`, `strongswan.service.d`) and passed on the `1730-trixie` image.
    - By design: WGFP receive stays in software for flows that are source-NATed on egress, which includes Tailscale's default subnet-route NAT.
 2. **Default-off silicon gates, one at a time from a cold boot**
-   - W3-5 (board test of its fixes first) → W4-2/W4-3 (with F-361) → T-FR-X2/X3.
+   - T-FR-X2/X3.
 3. **Off-board code**
    - T-FR-X7 slow-path L4CV + KeyGen `skb->hash`, or the T-FR-X1 `fman-emulator` CI harness.
-   - Inbound VTI steering and W3-3 decap (D2).
+   - Inbound VTI steering.

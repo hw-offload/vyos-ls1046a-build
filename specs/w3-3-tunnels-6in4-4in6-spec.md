@@ -1,6 +1,6 @@
 # W3-3 (`G11` / `#24`): 6in4 (`sit`) & 4in6 (`ip6_tnl`) Tunnel Offload Specification
 
-**Status: encap-only offload implemented behind the default-off `tunnel_offload` switch: `fdo.ko` classifies and approves 6in4/4in6 encap flows delivered as `FLOW_ACTION_TUNNEL_ENCAP` (D1), and fixup `F-358` emits the `0x44` record. Decap stays in software (D2). Both channels carry the D1 delivery patch (`kernel/common/patches/fixes/186-nf-flow-offload-tunnel-path.patch`). No soft-parser code, no MURAM write. Silicon behaviour is unproven (board proof B1-B6).**
+**Status: encap and decap offload implemented on both channels (`tunnel_offload`, default on) and proven on the silicon of both (cold boot). Both directions of 6in4 and 4in6 run at 9.15 Gbit/s over a 1500 B underlay without CPU load. `F-358` emits the `0x44` insert, `F-366` the `0x19` strip and the parser program, and `kernel/common/patches/fixes/186-nf-flow-offload-tunnel-path.patch` delivers the encap rule. Records need no MURAM; the strip classes take their tables from the PCD arena. UDP encap still needs an underlay that is larger than the LAN MTU.**
 
 ## 1. Owned Soft-Parser Arena (`T-M6-SP1` / `T-M6-SP2`)
 
@@ -9,35 +9,36 @@
 - **Non-overlapping arena reservations:**
   1. `0x40..0xc7` (`136` bytes): existing `F-266`/`F-334` shared control-punt image (TCP SYN/FIN/RST + IPv4 options + IPv6 Hop-by-Hop).
   2. `0x100..0x27f`: per-port `F-332` RSS punt bytecode (`10` words/port).
-  3. Contiguous tunnel soft-parser slots (`>= 0x280`, strictly `< 1984`):
-     - `6in4` (`sit`): IPv4 `proto == 0x29` hook advancing parse offset into inner IPv6 header.
-     - `4in6` (`ip6_tnl`): IPv6 `nexthdr == 0x04` hook advancing parse offset into inner IPv4 header.
+  3. The tunnel branch is part of the per-port control-punt program (`F-366`), not a separate slot. It runs in the outer IP header's soft sequence and selects the strip class with a `KG_DIRECT` NIA.
 
 ## 2. Encap / Decap & Fail-Closed Limits
 
 - **Encap (`INSERT_L3_HDR` `0x44`):** pre-built outer IPv4 (20 B) or IPv6 (40 B) header template. Microcode 210.10.1 does **not** dynamically copy outer DF from inner packets; flows requiring dynamic outer DF, IPv4 options, IPv6 extension headers, or nested tunnels (`tunnel-in-tunnel`) MUST fall back to software (`unsupported_feature`).
-- **Decap (`REMOVE_FIRST_IP_HDR` `0x19`):** strips outer IP header, followed by inner TTL/hop-limit decrement (`0x21`/`0x29`) and `INSERT_L2_HDR` (`0x41`).
+- **Decap (`REMOVE_FIRST_IP_HDR` `0x19`):** strips the outer IP header, followed by the inner TTL/hop-limit decrement (`0x21`/`0x29`), an optional single VLAN push and `INSERT_L2_HDR` (`0x41`). The parser program punts what Linux must see: outer CE, outer IPv4 fragments and options, outer IPv6 extension headers, outer TTL 1, inner TTL or hop limit 1, inner options and inner TCP SYN/FIN/RST.
 - **Revocation:** tunnel endpoint route/neighbour change or `sit`/`ip6tnl` netdev down flushes all records referencing that tunnel netdev.
 
-## 3. Default-Off Classifier in `fdo.ko`
+## 3. Classifier in `fdo.ko`
 
-- **Switch:** module parameter `tunnel_offload` (bool, default `0`, `0644`). With it off, `fdo_flow_offload_replace()` never calls into `fdo_tunnel.c`, so behaviour is unchanged.
-- **Gate:** with the switch on, `fdo_tnl_replace_gate()` runs after `fdo_parse_action()` and after the conntrack-zone hold. A flow whose `META` ingress is a `sit` netdev (`ARPHRD_SIT`, kind `sit`) or an `ip6tnl` netdev (`ARPHRD_TUNNEL6`, kind `ip6tnl`, proto `0` or `IPPROTO_IPIP`), whose egress is one, or that carries a `FLOW_ACTION_TUNNEL_ENCAP` entry, gets exactly one verdict, counted in the read-only `tunnel_stats` parameter. The gate returns `1` only for an approved encap (`ok`), `0` for a non-tunnel flow, and `-EOPNOTSUPP` (`unsupported_action` fallback) otherwise. Verdicts beyond the template rules: `decap_software` (D2), `no_path` (tunnel netdev handed over without the D1 encap entry: the kernel hook refused the header or the underlay, or the outer next hop is not resolved yet), `transit` (outer protocol 41/4 flow of a tunnel the router only forwards), `path_mismatch` (encap entry disagrees with the tunnel netdev, or the redirect is not a plain Ethernet FMan port, or the route to the remote endpoint leaves elsewhere or the cached neighbour differs from the rule's MAC), `combo` (NAT, VLAN edit, IPsec or PPPoE on the same flow), `mtu` (A.5) and `no_emitter` (the kernel's `fman_pcd` lacks `F-358`).
+- **Switch:** module parameter `tunnel_offload` (bool, default `1`, `0644`). With it off, `fdo_flow_offload_replace()` never calls into `fdo_tunnel.c`, so behaviour is unchanged.
+- **Gate:** with the switch on, `fdo_tnl_replace_gate()` runs after `fdo_parse_action()` and after the conntrack-zone hold. A flow whose `META` ingress is a `sit` netdev (`ARPHRD_SIT`, kind `sit`) or an `ip6tnl` netdev (`ARPHRD_TUNNEL6`, kind `ip6tnl`, proto `0` or `IPPROTO_IPIP`), whose egress is one, or that carries a `FLOW_ACTION_TUNNEL_ENCAP` entry, gets exactly one verdict, counted in the read-only `tunnel_stats` parameter. The gate returns `1` for an approved encap, `2` for an approved decap (both counted `ok`), `0` for a non-tunnel flow, and `-EOPNOTSUPP` (`unsupported_action` fallback) otherwise. Verdicts beyond the template rules: `no_path` (tunnel netdev handed over without the D1 encap entry: the kernel hook refused the header or the underlay, or the outer next hop is not resolved yet), `transit` (outer protocol 41/4 flow of a tunnel the router only forwards), `path_mismatch` (encap entry disagrees with the tunnel netdev, or the redirect is not a plain Ethernet FMan port, or the route to the remote endpoint leaves elsewhere or the cached neighbour differs from the rule's MAC), `combo` (NAT, IPsec or PPPoE on the same flow; encap accepts a VLAN pop, decap a single VLAN push), `mtu` (A.5) and `no_emitter` (the kernel's `fman_pcd` lacks `F-358`).
 - **D1 driver contract:** the encap rule must carry exactly one `FLOW_ACTION_TUNNEL_ENCAP` whose `ip_tunnel_info` is a TX key with no tunnel id, ports, options, nexthop object or FOU/GUE encapsulation (`fdo_tnl_info_params()`), a `REDIRECT` to the lower Ethernet port and Ethernet mangles that write both underlay MACs completely (`fdo_tnl_eth_mangle()`/`fdo_tnl_eth_ok()`, decoded in the raw-memory layout of `flow_offload_eth_src/dst()`). The tuple cookie's NEIGH `ifidx` names the tunnel netdev, whose parameters must match the encap key (`fdo_tnl_params_match()`; ECN bits ignored).
 - **Underlay next hop:** an approved flow skips the inner next-hop lookup and resolves the outer next hop through the normal neighbour path (as an outbound IPsec flow does), so `follows_neigh` republishes on a MAC change. REPLACE falls back with `-EAGAIN` when the resolved port or MACs differ from the rule's REDIRECT and mangles.
-- **MTU rule (`fdo_tnl_mtu_ok()`):** the largest IP packet the ingress MAC admits must not exceed the tunnel MTU, and with the outer header it must fit the underlay MTU, for both families. That size is `max(port MTU, 1500) + 8` (`fdo_tnl_rx_max_ip()`, after `dpaa_apply_max_frame()` in patch `0177`), because a frame above the port MTU still reaches the record and `0x44` does not check it (B4). A 1500 B LAN therefore needs a tunnel MTU of at least 1508 and an underlay MTU of at least 1528 (6in4) or 1548 (4in6); over a 1500 B underlay every flow stays in software. The `F-262` block re-checks it against the egress MTU.
+- **Decap gate:** the tunnel netdev names the ingress in `META`, and no block is bound to it, so `fdo_tnl_block_installs()` lets the FMan port below it install. The rule needs both strip classes on that port, `ttl_punt`, no inbound IPsec policy and no default block. The record goes into the strip class table, and `fdo_hw` closes the classes to new records while the parser program changes.
+- **MTU rule, encap:** an inner packet of any size can reach the record (`max(port MTU, 1500) + 8`, `fdo_tnl_rx_max_ip()`). If that size plus the outer header fits the underlay (`fdo_tnl_mtu_ok()`), every protocol is offloaded and the record has no size check. Otherwise only TCP is offloaded, with the `0x05` check at the tunnel size, and only if the segment size the receiver advertised also fits (A.5). UDP stays in software.
+- **MTU rule, decap:** the strip record has no size check, so the largest packet the port admits, less the outer header, must fit the egress route (`fdo_tnl_flow_mtu_ok()`).
+- **Segment size (`fdo_mss.c`):** a `POST_ROUTING` hook behind every MSS clamp stores the MSS option of each SYN in the conntrack (`td_mss`, kernel patch `190`, in existing padding). `MSS + 20 + IP header` bounds every packet of the opposite direction. A connection whose SYN was not seen has no bound.
 - **Revocation:** `tnl_ifindex` joins the device-change hit set (`NETDEV_DOWN`, `NETDEV_UNREGISTER`, `NETDEV_CHANGE` and `NETDEV_CHANGEMTU` on a `sit`/`ip6tnl` netdev queue it; lower-port changes use the existing paths), the remote endpoint joins the FIB-change match, and underlay neighbour changes follow the existing `nh_ifindex`/`nh_ip` path.
 - **Static-template rules (`fdo_tnl_check()`):** refuse a wildcard endpoint (including ISATAP), FOU/GUE or `collect_md` encapsulation, a non-Ethernet underlay or tunnel-to-tunnel flow, an inherited TTL/hop limit (`0`), an inherited TOS/traffic class, dynamic DF (`sit` with DF and MTU below `1280`), an inherited flow label, the `ip6tnl` encapsulation-limit option (any tunnel without `IP6_TNL_F_IGN_ENCAP_LIMIT`; VyOS defaults `encaplimit` to `4`, so `encaplimit none` is required), and decap DSCP copy (`RCV_DSCP_COPY`). The inner family must match the mode: IPv6 for 6in4, IPv4 for 4in6.
 - **W2-6 holds:** the tunnel netdev and its underlay must pass `fdo_flow_ingress_eligible_rcu()` (no VRF, macvlan, `rx_handler` or foreign namespace). Decap requires no `XFRM_POLICY_IN` policy and no default block in the inbound direction. Encap applies the same rule to `XFRM_POLICY_OUT`, so traffic that IPsec protects outside the tunnel cannot leave in cleartext. The non-default conntrack zone hold runs before the gate.
 - **Template (`fdo_tnl_build_outer()`):** a 20 B IPv4 or 40 B IPv6 outer header, matching the vendor `tnl_build_header()`. IPv4 total length, identification and checksum, and IPv6 payload length, are `0` so the microcode can fill them per packet. ECN is Not-ECT, and DF is never set (D5). An inherited TOS stays refused until B3 shows what inherit TC copies.
 - **ECN deviation:** Linux copies inner ECT into the outer header per packet. A fixed template cannot, so an offloaded flow runs in RFC 6040 compatibility mode (outer Not-ECT, D3).
-- **Emitter (`F-358`):** `struct fman_pcd_fe_flow_action` gains `tnl_type` (1 = 4o6, 2 = 6o4), `tnl_hdr_len` and `tnl_hdr[40]`, advertised by `FMAN_PCD_FE_TNL_INSERT`. `fe_flow_add` emits `0x44` (`calc_cksum` for 6o4, identification start 1, statistics pointer 0) after NAT and before `0x41`, switches the `0x41` EtherType to the outer family and sets the enqueue `hdr_xpnd_sz` to the header length. It requires an L2 rewrite and refuses with `-EOPNOTSUPP` an egress MTU, policer, DSCP map, VLAN push, PPPoE, bridge, OH fragmentation, NAT-T or fragment-disable on the same record, and with `-E2BIG` a record over the 256 B budget. A record with `tnl_type` 0 is byte-identical to before.
+- **Emitter (`F-358`):** `struct fman_pcd_fe_flow_action` gains `tnl_type` (1 = 4o6, 2 = 6o4), `tnl_hdr_len` and `tnl_hdr[40]`, advertised by `FMAN_PCD_FE_TNL_INSERT`. `fe_flow_add` emits `0x44` (`calc_cksum` for 6o4, identification start 1, statistics pointer 0) after NAT and before `0x41`, switches the `0x41` EtherType to the outer family and sets the enqueue `hdr_xpnd_sz` to the header length. It requires an L2 rewrite and refuses with `-EOPNOTSUPP` an egress MTU without fragment-disable, policer, DSCP map, VLAN push, PPPoE, bridge, OH fragmentation, or NAT-T on the same record, and with `-E2BIG` a record over the 256 B budget. A record with `tnl_type` 0 is byte-identical to before.
 - **Kernel side of D1 (`fixes/186`):** `sit` and `ip6_tnl` report a `DEV_PATH_TUNNEL` hop from `ndo_fill_forward_path` only to a caller that sets `ctx->tunnel`; for any other caller the path ends at the tunnel netdev, so the software flow is unchanged. `nf_flow_offload_rule_alloc()` asks for the hop for every rule it builds and keeps nothing in the flow. The hook refuses a header that differs per packet, a `fwmark`, FOU/GUE, an IPsec-protected or IPv6-gateway outer route, and the builder refuses any underlay that is not a plain Ethernet port. The rule then keeps its previous form and the flow stays in software.
 - **Checks:** `tests/flowtable-tunnel-e2e/run.sh` (qemu guest, both kernels: software flow, `TUNNEL_ENCAP` key, underlay port and MACs, next-hop change, refusals, reference and leak checks), KUnit `fdo_tunnel_suite` (`tests/fdo_test_tunnel.c`: templates, refusals, mangle decode, `ip_tunnel_info` lowering, MTU table), host `tests/test_w3_3_tunnels.py` (which locks the C golden templates and MTU table to the host model) and `tests/test_f358_tunnel_insert.py` (applies `F-358` to the assembled `fman_pcd`).
 
 ## Addendum: resolved design
 
-This addendum answers the four open items of the held prototype (commit `7809a0c0`, section 4 of its copy of this spec): flowtable delivery, the `0x44`/`0x19` record emitter, soft-parser ownership, and ECN/MTU/revocation. Nothing here is silicon-proven yet. The board proof each answer still needs is listed at the end, and every MURAM or parser-RAM write is an open decision.
+This addendum answers four design questions: flowtable delivery, the `0x44`/`0x19` record emitter, soft-parser ownership, and ECN/MTU/revocation.
 
 ### A.1 Delivery of the tunnel to the flow-offload path
 
@@ -52,23 +53,31 @@ The kernel must therefore describe the tunnel to the driver. Two shapes are poss
 1. **Kernel path hop (recommended).** A local kernel patch gives `sit` and `ip6_tnl` (ipip6) an `ndo_fill_forward_path` that pushes a `DEV_PATH_TUNNEL` hop. The hop records the outer family, protocol (41 or 4), TTL, TOS, flags (inherit TOS, DF, encap limit, DSCP copy, flow-label hash), the source and destination addresses, the next hop, the lower ifindex and the next-hop MAC. The walk then continues on the underlay device, and an unresolved underlay neighbour returns `-EAGAIN` so the flow is retried rather than offloaded with a zero MAC.
    - The vendor carries exactly this as `struct nf_flow_tunnel` (`we-are-mono/ASK:patches/kernel/6.18/143-ask-flowtable-tunnel-path.patch`, lines 77-120 and 195-236).
    - That patch rides on the vendor's `FLOW_CLS_HAS_NF_CONTEXT` ABI (`nf_dst`, `nf_session`), and our tree does not carry it: neither `include/net/flow_offload.h` in the assembled tree nor `fdo.ko` uses those fields. Port only the data model, `DEV_PATH_TUNNEL` and the tunnel record kept in `flow_offload_tuple` and `nf_flow_route`.
-   - Hand the record to the driver through the hardware rule, not through the software tuple. `nf_flow_rule_route_ipv4/ipv6` appends a `FLOW_ACTION_TUNNEL_ENCAP` or `FLOW_ACTION_TUNNEL_DECAP` entry (already defined; `nf_flow_table_offload.c:664-731` uses them today for lwtunnel). The entry carries an `ip_tunnel_info` built from the record. In the encap direction the rule also points `REDIRECT` and the Ethernet mangles at the lower device and the underlay next hop. In the decap direction `META.ingress_ifindex` is the lower device.
-   - As implemented, the record is resolved again for every hardware rule and is not kept in `flow_offload_tuple` or `nf_flow_route`. A record stored with the flow would keep the old next-hop MAC after an underlay change, REPLACE would refuse it with `-EAGAIN` on every refresh, and the flow could not re-offload (B5). `FLOW_ACTION_TUNNEL_DECAP` is not emitted while decap stays in software (D2).
+   - Hand the record to the driver through the hardware rule, not through the software tuple. `nf_flow_rule_route_ipv4/ipv6` appends a `FLOW_ACTION_TUNNEL_ENCAP` or `FLOW_ACTION_TUNNEL_DECAP` entry (already defined; `nf_flow_table_offload.c:664-731` uses them today for lwtunnel). The entry carries an `ip_tunnel_info` built from the record. In the encap direction the rule also points `REDIRECT` and the Ethernet mangles at the lower device and the underlay next hop. In the decap direction nothing is added: the rule names the tunnel netdev as `META` ingress, and the driver finds the port below it with a route lookup for the remote endpoint.
+   - As implemented, the record is resolved again for every hardware rule and is not kept in `flow_offload_tuple` or `nf_flow_route`. A record stored with the flow would keep the old next-hop MAC after an underlay change, REPLACE would refuse it with `-EAGAIN` on every refresh, and the flow could not re-offload (B5). `FLOW_ACTION_TUNNEL_DECAP` is not emitted.
    - The software tuple keeps the tunnel netdev as its NEIGH egress, so the software fast path still encapsulates through `sit` or `ip6_tnl`. On 7.4 the same patch also makes `ip6_tnl` accept an IPv4 inner, which removes the `-ENOENT` above.
 2. **Driver-side resolve.** `fdo.ko` maps the tunnel netdev to the underlay itself: it reads the parms, does a FIB lookup on the remote endpoint, and looks up the neighbour. No kernel patch is needed. The cost is that the driver's lookup can disagree with the kernel's own transmit path, for example on policy routing, VRF or `fwmark`, and nothing then tells the driver it was wrong. The vendor rejected this approach for that reason (patch 143 commit message, lines 8-60).
 
-The key format needs no new scheme. Production uses one match-all scheme with the 46-byte dual-lane generic key: a family byte (L3 byte 0 masked `0xF0`), the validated IPv4 src/dst lane (`0x0b`), the validated IPv6 src/dst lanes (`0x1b`), the protocol byte, and the L4 ports (qdrant 2026-08-21 and 2026-09-06; `F-224`/`F-243`). The hard parser follows protocol 41 into the IPv6 HXS and protocol 4 into the IPv4 HXS when the outer header is the first IP header (RM §5.9.4.7.7, Tables 5-344/5-346). So for a 6in4 frame:
+The key format needs no new scheme. Production uses one match-all scheme with the 46-byte dual-lane generic key: a family byte (L3 byte 0 masked `0xF0`), the validated IPv4 src/dst lane (`0x0b`), the validated IPv6 src/dst lanes (`0x1b`), the protocol byte, and the L4 ports (qdrant 2026-08-21 and 2026-09-06; `F-224`/`F-243`). The hard parser follows protocol 41 into the IPv6 HXS and protocol 4 into the IPv4 HXS when the outer header is the first IP header (RM §5.9.4.7.7, Tables 5-344/5-346). So for a 6in4 frame, as measured on the board:
 
 - The family byte is `0x40` and the IPv4 lane holds the outer addresses.
-- The IPv6 lanes hold the inner addresses.
+- The IPv6 lanes are zero: codes `0x0b` and `0x1b` select the first IP header only.
 - The protocol byte and the ports come from the inner L4 header.
 
-4in6 is the mirror image, with family `0x60`, the IPv6 lanes outer and the IPv4 lane inner. That is the vendor tunnel key (outer protocol and addresses plus the inner tuple; `cdx/cdx_pcd.c:206-226`, `cdx/cdx_ehash.c:1437-1460`), produced by the existing extract commands. A plain IPv4 or IPv6 record always has the other family's lane zero, so a tunnel record cannot alias a native one. The decap record goes in the per-port table of the underlay ingress port.
+4in6 is the mirror image, with family `0x60`, the outer addresses in the IPv6 lanes and a zero IPv4 lane. The routed key therefore cannot carry a decap record: two inner host pairs with the same protocol and ports in one tunnel have the same key, and the second would be sent to the first one's next hop.
 
-Two consequences follow:
+Decap needs its own per-port FE class, one per mode, because both modes together exceed the 56-byte key limit. Codes `0x0c` (IPv4) and `0x1c` (IPv6) select the second IP header. The measured 45-byte keys, which the production key extends, are:
 
-- Whether the protocol byte (`0x72`, `IP_PID_NO_V`) and the validated lanes select the first or the last header of a family is not proven for a two-header frame. That is board proof B1.
-- A transit IPv4 protocol-41 flow (a tunnel that only passes through the router) is already keyed by its inner tuple in hardware, so an IPv4 record built with protocol 41 and zero ports never hits. That is harmless: the record misses, the frame goes to the host, and nothing is misdelivered. The driver should still refuse to offload transit protocol 41/4 flows rather than install a dead record.
+| Mode | Generic extract commands | Key |
+| --- | --- | --- |
+| 6in4 | `0x87FF0B0C 0x8FFF1C08 0x8FFF1C18 0x80FF7200 0x83FF7E00` | outer IPv4 pair, inner IPv6 source, inner IPv6 destination, inner protocol, inner ports |
+| 4in6 | `0x8FFF1B08 0x8FFF1B18 0x87FF0C0C 0x80FF7200 0x83FF7E00` | outer IPv6 source, outer IPv6 destination, inner IPv4 pair, inner protocol, inner ports |
+
+This has the same fields as the vendor tunnel key (outer protocol and addresses plus the inner tuple; `cdx/cdx_pcd.c:206-226`, `cdx/cdx_ehash.c:1437-1460`), which also uses a separate scheme. The production key is 50 bytes: two more extracts add the outer VLAN TCI (`0x81FF0500`) and the PPPoE session ID (`0x81FF0802`), so the same tunnel addresses on two VLANs or sessions cannot share a record. The decap record goes in the class table of the underlay ingress port.
+
+One consequence follows:
+
+- A transit IPv4 protocol-41 flow (a tunnel that only passes through the router) is keyed in hardware by its outer addresses with the inner protocol and ports, so an IPv4 record built with protocol 41 and zero ports never hits. That is harmless: the record misses, the frame goes to the host, and nothing is misdelivered. On a port with strip classes the driver refuses forwarded protocol 41, so a 6in4 tunnel that only passes through stays in software while `tunnel_offload` is on. Forwarded GRE, IPIP and ESP are not affected.
 
 ```mermaid
 sequenceDiagram
@@ -82,7 +91,7 @@ sequenceDiagram
     CT->>RT: software tuple keeps the tunnel netdev as NEIGH egress
     RT->>FDO: META ingress, TUNNEL_ENCAP/DECAP(ip_tunnel_info), REDIRECT lower dev, eth mangles
     FDO->>FDO: gate on tunnel_offload, refuse list (A.4), MTU rule (A.5)
-    FDO->>HW: 46 B dual-lane key, opcode chain (A.2), per-port table of the underlay port
+    FDO->>HW: encap 50 B routed key in the LAN port table, decap 49 B strip key in the underlay port's class
 ```
 
 ### A.2 Header emitter for `0x44` and `0x19`
@@ -125,30 +134,34 @@ The statistics pointer stays 0. That makes the emitter DDR-only: no MURAM is all
 
 ### A.3 Soft-parser ownership
 
-No soft-parser code is needed to parse or key 6in4/4in6. The hard parser already walks into the inner header (A.1), and RM §5.9.4.7.7 supports exactly two IP layers, which matches this feature's no-nesting rule.
+The hard parser walks into the inner header by itself (A.1). The program is needed to select the strip class and to punt.
 
-The vendor soft parser (`we-are-mono/ASK:config/pcd/cdx_sp.xml:79-150`) adds only policy checks on a tunnel frame. It punts TTL 0/1 and IPv4 options, and on `nextp == 0x29` it punts an outer-CE frame on receive ports before exiting to the IPv6 HXS. The IPv6 schema handles 4in6, with an encap-limit destination option, the same way. Those punts are what A.4 needs for RFC 6040 decap.
+`fman_pcd` owns it as part of the per-port control-punt program (`F-266`, `F-364`, `F-365`, `F-366`). `FMAN_PCD_PUNT_DECAP` adds the tunnel branch. In the outer IP header's soft sequence the program punts an outer CE or an outer fragment, and for protocol 41 or next header 4 it writes the `KG_DIRECT` scheme of the strip class to `$nia`. That choice survives the inner headers, and a later punt (inner TTL, options, TCP control) overrides it.
 
-If tunnel SP code is added, `fman_pcd` owns it alongside the existing images. The rules are:
-
-- It goes in a contiguous slot at or above `0x280` (`0x40..0xc7` is `F-266`/`F-334` and `0x100..0x27f` is `F-332`). The total stays below 1984 B, and the section 1 validator enforces both.
-- It is loaded with the `F-266` sequence: PEN 1→0, wait for `PSTAT` idle, load, PEN 0→1.
-- It punts by writing `$nia` (RA bytes 93–95), not only `$hpnia` (qdrant 2026-10-20). The vendor's "unconfirmed exit" punt depends on LCV confirmation, which the single match-all scheme does not use (`F-226`), so it cannot be copied as is.
-
-The PEN toggle stops the parser for every port. A live parser stop has wedged RX (qdrant 2026-08-20), and the `F-266` hook has not yet been seen firing on silicon. Tunnel SP code therefore waits for `F-266` proof and is an approval item (D2).
+Order matters. Both strip classes are attached before the program refers to them, and the program stops referring to them before they are detached. A port carries at most three classes, and the strip classes share it only with the IPsec ESP class.
 
 ### A.4 ECN
 
-- **Encap.** With inherit TC clear, the outer header carries the template's fixed DSCP and Not-ECT. That is RFC 6040 compatibility mode, which is legal, but it differs from Linux: `ip_tunnel` copies the inner ECN in normal mode, so ECN marks on the underlay are lost. With inherit TC set, the outer TOS/TC is the inner byte, DSCP and ECN together. That equals Linux for a `tos inherit` tunnel, so inherit TC becomes the supported mode for such tunnels instead of a refusal. What bit 27 copies is board proof B3. A fixed-TOS tunnel stays offloadable in compatibility mode only behind the default-off `tunnel_offload` switch (D3).
-- **Decap.** `0x19` can copy DSCP but has no ECN logic. RFC 6040 §4.2 requires an outer CE to set CE on an ECT inner and to drop a Not-ECT inner, and a blind strip does neither. Until an SP CE punt exists (A.3), decap records are not installed: 6in4/4in6 offload is encap-only, and decap stays in software. This is decision D2.
+- **Encap.** With inherit TC clear, the outer header carries the template's fixed DSCP and Not-ECT. That is RFC 6040 compatibility mode, which is legal, but it differs from Linux: `ip_tunnel` copies the inner ECN in normal mode, so ECN marks on the underlay are lost. With inherit TC set, the outer TOS/TC is the inner byte, DSCP and ECN together. That equals Linux for a `tos inherit` tunnel, so inherit TC becomes the supported mode for such tunnels instead of a refusal. What bit 27 copies is board proof B3. A fixed-TOS tunnel is offloaded in compatibility mode (D3).
+- **Decap.** `0x19` can copy DSCP but has no ECN logic. RFC 6040 §4.2 requires an outer CE to set CE on an ECT inner packet and to drop a Not-ECT inner packet. The parser program punts every outer CE frame, and Linux applies the rule.
 
 ### A.5 MTU and PMTU
 
-210.10.1 fills the IPv4 fragment field itself and ignores the template DF, so the outer IPv4 header never carries DF (`cdx/cdx_flowtable_hw.c:450-474`). Outer DF therefore cannot be honoured, and the oversize decision must be made before the frame grows. The rules per direction:
+210.10.1 fills the IPv4 fragment field itself and ignores the template DF, so the outer IPv4 header never carries DF (`cdx/cdx_flowtable_hw.c:450-474`). The `0x05` check with fragment-disable counts the outer header. What it does with a larger packet was measured on `rolling`:
 
-- **6in4 encap (outer IPv4).** Make the ENQ MTU the underlay MTU and enable host-pass on oversize (`BPID_ENABLE` clear, DF-honor `OpMask`), so an oversize frame reaches the host, which sends the ICMPv6 Packet Too Big. For IPv4 this host-pass is measured (qdrant 2026-10-09, `F-262`). Whether it fires on the post-insert outer IPv4 header is board proof B4. If it does not, refuse.
-- **4in6 encap (outer IPv6).** The IPv6 fragmenter has no host-pass and drops silently (`F-262`). Offload only when the largest packet the ingress MAC admits plus 40 is at most the underlay MTU, so no inner frame can exceed it. Otherwise refuse with `unsupported_feature`.
-- **Decap.** The frame shrinks. The existing routed-flow egress rules apply to the inner header: IPv4 DF-honor host-pass, and IPv6 flows that need an egress MTU stay refused (`F-262`).
+| Inner packet above the tunnel MTU | Result |
+| --- | --- |
+| IPv4, DF set (4in6) | punted; Linux sends ICMP with the tunnel MTU |
+| IPv4, DF clear (4in6) | sent as an oversize outer frame, lost on a 1500 B link, no ICMP |
+| IPv6 (6in4) | the same: sent oversize, no Packet Too Big |
+
+The check alone is therefore not enough, and the microcode has no host pass for IPv6 (`F-262`). The vendor accepts the loss and asks for a clamped MSS. FDO admits a TCP flow only when the MSS that its receiver advertised, as seen behind any clamp, keeps every segment within the tunnel MTU. Otherwise the flow stays in software and path MTU discovery works. So:
+
+- an endpoint behind the tunnel that advertises a fitting MSS needs no configuration;
+- for hosts on a 1500 B LAN at both ends, clamp the MSS on the tunnel interface to get hardware offload;
+- UDP over a 1500 B underlay stays in software, because nothing bounds its size.
+
+The same bound admits IPv6 inside IPsec, and IPsec over IPv6, on a 1500 B WAN.
 
 The tunnel netdev MTU, the underlay MTU and the ingress MTU are captured at REPLACE. `NETDEV_CHANGEMTU` on any of them revokes the flow (A.6).
 
@@ -170,8 +183,8 @@ D1-D4 are approved with the recommended options below; D5 follows from the micro
 
 
 - **D1. Delivery shape.** Recommendation: shape 1, a local kernel patch for both channels that adds the `DEV_PATH_TUNNEL` hop and passes the tunnel to the driver as `FLOW_ACTION_TUNNEL_ENCAP`/`DECAP` plus the lower-device redirect. This is the vendor data model without the vendor `FLOW_CLS_HAS_NF_CONTEXT` ABI. On 7.4 the patch also lets `ip6_tnl` accept an IPv4 inner. It is a kernel patch, so it needs approval.
-- **D2. Tunnel soft-parser code and decap.** Recommendation: ship encap-only first, and decap no earlier than `F-266` silicon proof plus an approved SP slot at or above `0x280` for the outer-CE and TTL punts. Loading parser RAM toggles the global PEN and needs approval.
-- **D3. ECN on fixed-TOS encap.** Recommendation: allow RFC 6040 compatibility mode (outer Not-ECT) behind the default-off `tunnel_offload` switch, documented as a deviation, and use inherit TC for `tos inherit` tunnels once B3 passes.
+- **D2. Tunnel soft-parser code and decap.** Done: the tunnel branch is part of the `F-266` program, which is proven on silicon.
+- **D3. ECN on fixed-TOS encap.** RFC 6040 compatibility mode (outer Not-ECT) is used, a documented deviation from Linux, and use inherit TC for `tos inherit` tunnels once B3 passes.
 - **D4. MURAM.** Recommendation: statistics pointer 0 in both `0x44` and `0x19`. A per-tunnel MURAM counter is a MURAM write and needs separate approval.
 - **D5. Outer DF.** It is never set, which is not configurable on 210.10.1. A tunnel with `pmtudisc` (the Linux default) is offloaded only under the A.5 MTU rules. The deviation is that the far side sees DF clear.
 
@@ -190,12 +203,14 @@ All runs use a cold boot, eth3 only, and a few pings or a short flow, never a fl
 
 Images 2026.12.31-0238 on 6.18.70 and 7.4.0, cold boot, same result on both.
 
-- **B1:** not compared byte by byte. Hits on both families show that the predicted key matches.
+- **B1: the predicted key was wrong.** Image 2027.01.01-0948 on 6.18.68, cold boot, one drop record at a time. The routed key of a tunnel frame holds the outer addresses, a zero inner lane, and the inner protocol and ports (TCP and UDP, both modes). Encap hits do not test this, because an encap flow arrives with one IP header. With a temporary class and the extract commands in A.1, a record matched its own inner flow 5/5 and a second inner source with the same ports 0/5, in both modes. A scheme chosen in the outer IP header's soft sequence (`095F 03ss 0048 0001 1BFE 0000`) stays selected while the hard parser walks the inner headers, for inner TCP and UDP, so the tunnel branch of the punt program can select the class.
 - **B2: pass.** Both families get a hardware hit, the outer lengths and the IPv4 checksum are correct, and MURAM used is unchanged.
 - **B3:** not run. Nothing in the driver sets bit 27.
-- **B4: fail with the rule based on the port MTU.** With the port MTU at 1400, inner packets above the tunnel limit left as 1501 B outer packets on a 1500 B link or were lost, and no ICMP was sent. The MTU rule above fixes this. **Pass with it** on images 2026.12.31-0505 (6.18.70 and 7.4.0, cold boot): over a 1500 B underlay with the port MTU at 1400, both families stay in software with verdict `mtu`, and oversize packets get an ICMP reply. With an underlay MTU of 1600 and tunnel MTU 1508, both families are offloaded and 1500 B inner packets arrive. Offload over a 1500 B underlay needs the `F-262` host pass on the post-insert header for 6in4, which is not proven; 4in6 has no host pass.
+- **B4: pass with the rules in section 3 and A.5.** A guard on the port MTU alone let inner packets above the tunnel limit leave as oversize frames. Image 2027.01.01-1106 with the current module (6.18.68, cold boot), 1500 B underlay: with a fitting or clamped MSS 9.15 Gbit/s in hardware, with a 1440 B MSS and no clamp 1.36 Gbit/s in software with working path MTU discovery. With an underlay MTU of 1600 and tunnel MTU 1508 all protocols are offloaded (6.18.70 and 7.4.0).
 - **B5: pass.** Each change removed or republished the record within about 0.3 s, and the flow offloaded again afterwards.
 - **B6: pass.**
+- **B7, decap: pass** (`rolling`, 6.18.68, cold boot). 6in4 and 4in6 carry TCP at 9.15 Gbit/s in each direction and UDP at 2 Gbit/s without loss, with a few packets per test on the CPU; software decap reached 0.87 Gbit/s. The same rate with a tagged LAN (pop before the insert, push after the strip). In both modes, 20 crafted frames of each kind: inner TTL 1, inner options or hop-by-hop, outer options, outer CE, outer TTL 1 and an unknown outer source go to the CPU 20/20, outer fragments 40/40; inner TTL 2 and a changed outer DSCP stay in hardware. Linux then sends the ICMP error, applies the ECN rule or reassembles. Frames with a wrong IPv4 header checksum are dropped by the parser.
+- **B8, revocation: pass.** Clearing `tunnel_offload` and adding an inbound IPsec policy each move a running stream to software, and undoing them moves it back. Forwarded GRE, IPIP and ESP keep their hardware path on ports with strip classes.
 
 ### Evidence
 

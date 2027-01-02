@@ -14,13 +14,13 @@ W4-3 (same-boot recovery after an unproven delete) in
 It also fixes the fail-closed behaviour, the fault-injection tests and the
 cold-board proof that must pass before `F-291` is lifted.
 
-By default `fman_pcd_port_recover()` still returns `-EOPNOTSUPP` (`F-291`),
-and a deaf FE port needs a cold power cycle. `F-356`
-(`bin/kernel-fixups/F_356.py`) implements the ownership checks (3.2), the
-write set (3.1), the applicability gate (4.1), the barriers and readback
-(4.2) and the D3 injection behind `fsl_dpaa_fman.fe_port_recover` (default
-0). `fdo.ko` implements W4-3 readmit (5) behind the `fe_orphan_readmit`
-trigger. Neither has run on silicon; section 8 is the outstanding proof.
+`fman_pcd_port_recover()` (`F-356`, `bin/kernel-fixups/F_356.py`) implements the
+ownership checks (3.2), the write set (3.1), the applicability gate (4.1) and
+the barriers and readback (4.2). An operator starts it from the `fe_recover`
+debugfs node. `fsl_dpaa_fman.fe_port_recover=0` refuses it with `-EOPNOTSUPP`,
+and a deaf FE port then needs a cold power cycle. The D3 injection has its own
+switch, `fe_recover_inject`, off by default. `fdo.ko` implements W4-3 readmit (5) behind the `fe_orphan_readmit`
+trigger. Section 8 passed on both channels; section 8.1 has the results.
 
 Out of scope: the FMan-wide wedge class (stuck `INV0`, stalled tasks), which
 no per-port recovery can clear (section 4.1); KeyGen scheme or CC tree
@@ -248,8 +248,8 @@ complete a SYNC proves nothing and changes nothing.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Refused: fe_port_recover=0 (default)
-    [*] --> Checked: fe_port_recover=1
+    [*] --> Refused: fe_port_recover=0
+    [*] --> Checked: fe_port_recover=1 (default)
     Checked --> ColdBoot: ownership or applicability fails
     Checked --> Disabled: checks pass
     Disabled --> Healthy: BSY timeout or SYNC failure, re-enable, no write
@@ -305,7 +305,7 @@ step is one command, and its output is read before the next.
    free counts, FQ counts, `fe_port` index bytes for `eth3`.
 2. Read-only applicability check on the healthy port: expect refusal by A5
    (not depleted) with no write.
-3. Enable `fe_port_recover` and write `deplete <port>` to the `fe_recover`
+3. Set `fe_recover_inject=1` and write `deplete <port>` to the `fe_recover`
    debugfs node (decision D3); no traffic is needed. Capture A1-A5.
 4. If A1-A4 refuse, stop: this is the wedge class, and a cold boot is
    required. Record it and do not retry.
@@ -320,6 +320,26 @@ step is one command, and its output is read before the next.
    - **9b (R2 — fail-closed `INV0` latch, last before cold boot):** with `ehash_sync_inject=1` (`F-282`/`F-293`), delete one offloaded flow to latch `inv0_faulted` and create an orphan. Write `1` to `fdo.fe_orphan_readmit`; expect `readmitted=0` (orphan stays held), re-publication refused (`-ESHUTDOWN`), no repeated dmesg retry storm, and a cold boot clears the fault.
 
 Any warm reboot voids the run. Report every result as cold.
+
+### 8.1 Results
+
+Passed on DUT1 (`rolling`, 6.18.71) and DUT2 (`trixie`, 7.4.0), two cold boots
+each, `eth3` (port `0x10`).
+
+| Step | Result |
+|---|---|
+| 2 | Parameter off: `-EOPNOTSUPP`. Healthy port: `-ENODATA`, no write |
+| 3-8 | Eight recoveries on DUT1, seven on DUT2. Offloaded TCP ran at 9.41 Gbit/s after each. One recovery per boot ran under a live 9.4 Gbit/s offloaded flow, which survived. PCD snapshot identical, MURAM free flat at 26,996 bytes |
+| 9a (R1) | One delete quarantined, no retry storm, `settled=1 held=0`, and the same 5-tuple went back to hardware at 9.41 Gbit/s |
+| 9b (R2) | Three orphans held, `settled=0 held=3`, port recovery refused with `-EHOSTDOWN`, `fdo-check` reports that the FMan needs a cold boot. Other flows ran in software. The cold boot cleared the latch |
+
+These runs prove recovery from the injected depletion (D3) only. Natural
+exhaustion has not been reproduced.
+
+While a record is quarantined, a new TCP connection that reuses its 5-tuple
+times out. This is intended: `nf_flow_state_check()` (`fixes/150`) drops a SYN
+on a closing flow whose hardware record may still forward, because that record
+would take the data of the new connection.
 
 ## 9. Evidence
 
@@ -375,6 +395,6 @@ Code (assembled tree, `drivers/net/ethernet/freescale/fman/`):
 |---|---|---|
 | D1 | MURAM write set W1-W5 | Approved. Every byte is inside an allocation proven owned by checks 3.2(2)-(6), and the set matches the arm-time writes. |
 | D2 | `FMFP_DRA` write to attribute stalled tasks | Declined. Any stalled task refuses; that costs only a cold boot in a case that already needs one. |
-| D3 | Depletion induction for the board proof | `deplete <port>` on the `fe_recover` debugfs node: with `fe_port_recover=1`, on an owned port whose `+0x58` is zero, writes `+0x58 = 1` and reads it back (`-EEXIST` if already non-zero). It proves only the recovery path, not recovery from real exhaustion; W4-2 claims only the injected case until a natural few-packet reproduction exists. |
-| D4 | Default | `fe_port_recover=0`; readmit runs only on an explicit `fe_orphan_readmit` write. Default on only in a separate commit after section 8 passes on two cold boots. |
+| D3 | Depletion induction for the board proof | `deplete <port>` on the `fe_recover` debugfs node: with `fe_port_recover=1` and `fe_recover_inject=1` (default 0), on an owned port whose `+0x58` is zero, writes `+0x58 = 1` and reads it back (`-EEXIST` if already non-zero). It proves only the recovery path, not recovery from real exhaustion; W4-2 claims only the injected case until a natural few-packet reproduction exists. |
+| D4 | Default | `fe_port_recover=1`, since section 8 passed; recovery and readmit run only on an explicit write. |
 | D5 | Park the port's KeyGen scheme | Not done. With `FMBM_RCFG.EN` clear no frame reaches KeyGen for the port. Revisit only if step 6 shows misdirected frames. |

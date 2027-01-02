@@ -291,6 +291,7 @@ rx_err_dme 0
 rx_err_fpe 0
 rx_err_fse 0
 rx_err_phe 0
+rx_parse_limit 0
 ern_cg_tdrop 0
 ern_wred 0
 ern_err_cond 0

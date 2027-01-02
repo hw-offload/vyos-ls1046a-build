@@ -9,12 +9,12 @@ Only FreeBSD is a realistic target. It is also the only one where the starting p
 | | FreeBSD | OpenBSD | NetBSD |
 |---|---|---|---|
 | LS1046A SoC support upstream | Yes: clockgen, eSDHC, DW PCIe, GPIO, thermal (`sys/arm64/qoriq/`) | No Layerscape support at all | No Layerscape FDT support (only `nxpiic` over ACPI for LX2160A) |
-| DPAA1 Ethernet upstream | Yes. A BSD-licensed rewrite landed on `main` in April 2026. It added a KeyGen driver and per-CPU RSS in August 2026 | None | None |
+| DPAA1 Ethernet upstream | Yes. A BSD-licensed rewrite landed on `main` in April 2026. It added a KeyGen driver and per-CPU RSS in August 2026. It builds for PowerPC only; arm64 needs a port first (§3.1) | None | None |
 | Proven offload product on this board | Yes. The vendor ships OPNsense 26.7.7 with ASK 1.x (`cdx.ko`, CMM, `pf_notify`) | No | No |
 | Flow-offload hook in the firewall | None upstream. The vendor patched `pf` with state-notification hooks (771 lines) | None (`pf`) | None (`npf`) |
 | Licence fit for GPL FDO code | An out-of-tree GPL module is fine, as the vendor's `cdx.ko` shows. Upstreaming needs BSD | GPL is not acceptable in the kernel, and there are no loadable modules (removed in 5.7) | Discouraged in the kernel. An out-of-tree module is possible |
-| DPAA1 driver only (no offload) | 6–11 person-weeks | 18–30 person-weeks | 18–30 person-weeks |
-| FDO at today's Linux feature level | **44–72 person-weeks** | 54–91 person-weeks, plus a permanent fork | 53–89 person-weeks |
+| DPAA1 driver only (no offload) | 6–11 person-weeks, plus the arm64 port (not estimated) | 18–30 person-weeks | 18–30 person-weeks |
+| FDO at today's Linux feature level | **44–72 person-weeks**, plus the arm64 port (not estimated) | 54–91 person-weeks, plus a permanent fork | 53–89 person-weeks |
 | Verdict | **Recommended if a BSD product is wanted** | Not recommended | Not recommended |
 
 A person-week here means one engineer who is fluent in the target kernel, works from this repository's silicon references, and has a dedicated DUT plus the dell 10G rig.
@@ -135,16 +135,27 @@ Justin Hibbits replaced the NCSW-based `sys/dev/dpaa` with a home-grown driver. 
 
 The tree on `main` is about 420 KB of C: `sys/dev/dpaa/{bman,qman,fman,fman_port_rx,fman_port_tx,fman_keygen,fman_muram,if_memac,if_dtsec,dpaa_eth,sec_*}.c`. It is not on `stable/15` or `releng/15.1`; those still carry the old NCSW driver, which upstream only builds for PowerPC. The new driver therefore targets FreeBSD 16.
 
+**It does not build for arm64.** Source read at `main` on 2027-01-01 (last driver commit `73bb2479274`); nothing was compiled or run:
+- `sys/conf/files.powerpc` lists the driver; `sys/conf/files.arm64` lists only `dpaa2`.
+- `fman.c` and `qman_portals.c` include `<powerpc/mpc85xx/mpc85xx.h>` unconditionally.
+- The portal cache operations (`dcbf`, `dcbz`, `dcbt`, `dcbi`) and the `lwsync` barrier have no arm64 version.
+- FMan registers go through plain `bus_read_4`/`bus_write_4`, and `struct qman_fd` is a big-endian bitfield. Neither is byte-swapped, so a little-endian CPU reads both wrongly.
+
+The MURAM allocator is a `vmem` arena created by `fman_init_muram()` in `fman.c` and private to `struct fman_softc`. `fman_muram.c` is not it: that file is incomplete and is in no build list.
+
 What it lacks for ASK2:
 - CC nodes and FE/external hash
 - header manipulation
 - policer profiles
 - KeyGen scheme grafts to a classifier
 - the per-port FM_CTL params page
-- an offload TX FQ API
+- an offload TX FQ API (the one TX FQ is on WQ1)
+- a shared MURAM allocator with a PCD reservation
+- 4 KiB RX buffers with a 256-byte aligned start (today 2 KiB, data at offset 48)
+- a microcode loader (it keeps what U-Boot loaded)
 - board pieces: SFP cages with LOS/TX-disable GPIO, the rollball SFP-10G-T, the GPY115 PHY
 
-The commits cite LS1043 and T-series boards. LS1046A has the same FMan v3 and mEMAC but has not been verified here.
+The first commit names LS1043 and the T-series as motivation. LS1046A has the same FMan v3 and mEMAC but has not been verified here.
 
 ### 3.2 The vendor's FreeBSD port (OPNsense)
 
@@ -208,6 +219,7 @@ Estimates are low/high person-weeks. "High" includes one round of the hardware w
 
 | # | Work package | Low | High | Notes |
 |---|---|---:|---:|---|
+| A0 | arm64 port of the base driver | — | — | Not estimated, and not in the total. Build lists, cache operations and barriers, byte order of registers, portal entries and frame descriptors (§3.1). Offer it upstream. Gate: a five-port software forwarding baseline, together with A1 |
 | A1 | Board bring-up on `main` | 3 | 6 | Mono DK DTB (`compatible = "mono,gateway-dk", "fsl,ls1046a"`), all five ports including 10G XFI (`xgmii`), SFP cages (LOS `GPIO_ACTIVE_HIGH`, TX-disable `GPIO_ACTIVE_LOW`), rollball SFP-10G-T, GPY115, EMC2305, INA234, U-Boot `booti` image. The vendor's BSD-licensed SFP/PHY/sensor code is the reference |
 | A2 | Base-driver items FDO relies on | 3 | 5 | Offload TX FQ allocation on WQ6 (F-199). RX buffer start aligned to 256 (A6-LOSS: `fmbm_rebm` 0x01000000, not BSM 272). Hardware port-id accessor. In-place KeyGen scheme graft instead of a parallel scheme (the 0104 lesson). `IFCAP_VLAN_HWTAGGING`. Contribute upstream |
 | A3 | PCD subsystem port | 8 | 12 | KG graft to AC_CC, CC tree, FE/ehash records, HM manip, PLCR (with `FMPL_GCR` EN/STEN), DCSR, caps probe, params page, MURAM ownership (§10.1), readback on every silent write (§10.2), key-layout self-test before engage (§10.4), §17 tripwires. Merge with upstream `fman_keygen.c` scheme ownership |
@@ -217,14 +229,14 @@ Estimates are low/high person-weeks. "High" includes one round of the hardware w
 | A7 | Tests and CI | 3 | 5 | KUnit cases to `ktest`/ATF, `buildkernel` on the Cobalt 100 runner, rig harness (`testrig-offload-quick-opns.sh` already has a `DUT_KIND=opnsense` FreeBSD backend) |
 | A8 | Product integration | 3 | 5 | OPNsense plugin: per-interface `offload ipv4/ipv6`, status page, configd actions |
 | A9 | Parity, soak and defect burn-down | 8 | 14 | The 24-cell 10×10 protocol, bidirectional, 64 B, CPS/churn, cold-boot reversibility (`pcd-snapshot diff` clean) |
-| | **Total** | **44** | **72** | One engineer: about 10–17 months. Two engineers: about 6–10 months, because A3 → A4 → A5 is a serial chain |
+| | **Total without A0** | **44** | **72** | One engineer: about 10–17 months. Two engineers: about 6–10 months, because A3 → A4 → A5 is a serial chain |
 
 Optional additions:
 - netmap support in the DPAA driver, for a VPP overlay like the Linux AF_XDP lane: 3–5
 - CEETM egress QoS behind ALTQ or the OPNsense shaper: 4–6
 - inline ESP through `ipsec_offload`: not estimated, because it is not done on Linux either
 
-The driver alone, without FDO, is A1 + A2 = **6–11 person-weeks**.
+The driver alone, without FDO, is A0 + A1 + A2: **6–11 person-weeks** plus A0.
 
 ### 4.2 FreeBSD, path B (not recommended): the vendor's FreeBSD 15.1 fork
 
@@ -268,7 +280,7 @@ This is the same shape as OpenBSD, with `npf` instead of `pf` and modules availa
 | Silicon lessons silently lost in a new base driver: RX alignment, WQ6, the FMPL enable, the params page before FE_ENTER, MURAM ownership | The same wedges and starvation as Linux. Each one cost days to weeks to find | Use a differential register oracle: run Linux FDO and the FreeBSD port on the same flows, then diff `pcd-snapshot` captures (KG schemes, BMI binds, MURAM) byte for byte. Keep the §17 tripwires and the readback-on-write rule |
 | `pf` semantics are not `nf_flow_table` semantics | Wrong offload eligibility, stale states, the FIN/RST linger (F-266 class), interactions with if-bound versus floating states and with `route-to`/`reply-to` | Start with an in-kernel consumer and a minimal hook (insert, established, remove). Admit only plain forward states first. Port F-266 and `offload_delay_ms` behaviour deliberately |
 | Upstream driver churn (it is about six months old, with refactors in Aug–Sep 2026) | Rebase cost | Engage the maintainer early. Upstream the base-driver items (A2) and a PCD extension API instead of carrying them |
-| LS1046A is unverified on the new upstream driver | A1 grows | Phase 0 boots the DK on `main` and measures software forwarding before committing |
+| The new upstream driver has never been built for arm64, so LS1046A is unverified | A0 is unestimated and comes before everything else | Phase 0 boots the DK on `main` and measures software forwarding before committing |
 | No FreeBSD DUT: `device-b` became `.145` (VyOS) on 2026-10-19 | Blocks everything | Dedicate a board, preferably on a smart plug for cold boots |
 | Software-path performance (CPS, first packets, control traffic) depends on the base driver and the FreeBSD stack | CPS/churn gates may lag Linux | Measure early (Phase 0). Treat CPS as a separate gate from offloaded throughput |
 | OpenBSD/NetBSD: no SoC support, no modules (OpenBSD), resistance to offload hooks | A permanent fork and high cost per release | Do not pursue unless there is a product reason |
@@ -277,7 +289,7 @@ This is the same shape as OpenBSD, with `npf` instead of `pf` and modules availa
 
 ```mermaid
 flowchart LR
-  P0["Phase 0 (2-4 pw)<br/>Boot Mono DK on FreeBSD main,<br/>5 ports, SFP, RSS<br/>Gate: SW forwarding baseline"]
+  P0["Phase 0 (A0 + 2-4 pw)<br/>Port the driver to arm64,<br/>boot Mono DK on FreeBSD main,<br/>5 ports, SFP, RSS<br/>Gate: SW forwarding baseline"]
   P1["Phase 1 (A2+A3, 11-17 pw)<br/>Base-driver items + PCD port<br/>Gate: pcd-snapshot diff vs Linux<br/>for one engaged port is byte-equal"]
   P2["Phase 2 (A4+A5, 14-22 pw)<br/>fdo core + pf front end<br/>Gate: routed v4 HIT at line rate,<br/>engage/disengage x100 clean"]
   P3["Phase 3 (A6-A8, 8-13 pw)<br/>Control plane, tests, OPNsense plugin<br/>Gate: offload regression battery"]
@@ -285,7 +297,7 @@ flowchart LR
   P0 --> P1 --> P2 --> P3 --> P4
 ```
 
-Phase 0 is cheap and answers the biggest unknown, which is LS1046A on the new upstream driver, before any FDO code moves. Phase 1's oracle gate is the main de-risking device: the Linux FDO image already produces a reference silicon state for every engaged configuration.
+Phase 0 answers the biggest unknown, which is LS1046A on the new upstream driver, before any FDO code moves. The arm64 port (A0) makes it larger than the 2–4 person-weeks of bring-up alone. Phase 1's oracle gate is the main de-risking device: the Linux FDO image already produces a reference silicon state for every engaged configuration.
 
 ## 8. Questions for the operator
 
