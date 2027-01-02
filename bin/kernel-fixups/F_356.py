@@ -1,16 +1,17 @@
-"""F-356: W4-2 opt-in FE workspace recovery from the owned allocation.
+"""F-356: W4-2 FE workspace recovery from the owned allocation.
 
 Patch 0163 derived the pool as (index - tnums * 512) & ~0xff, which is
 256 bytes late on the board layout (index 0x56500, pool 0x54400). F-291
-replaced it with a cold-boot refusal. This fixup keeps that refusal as the
-default and, only with fsl_dpaa_fman.fe_port_recover=1, implements
+replaced it with a cold-boot refusal. This fixup keeps that refusal for
+fsl_dpaa_fman.fe_port_recover=0 and otherwise (the default) implements
 specs/w4-port-recovery-spec.md: ownership from the gen_pool record and the
 live +0x54/index, a read-only applicability check (FMFP_EXTC INV0, the
 INV0 fault latch, FMFP_PSn and FMFP_TSn STL, +0x58 non-zero), RX stop with
 the F-274 BSY drain, the F-310 INV0+HC barrier, a stall rescan, then the
 W1-W5 writes with full readback. A readback mismatch leaves RX stopped and
 the port faulted. "deplete <port>" on the fe_recover debugfs node is the
-lab-only D3 injection (+0x58 = 1 on an owned, healthy port).
+lab-only D3 injection (+0x58 = 1 on an owned, healthy port), behind
+fe_recover_inject=1.
 
 fman.c/h gain read-only FMFP_PSn/FMFP_TSn accessors; fman_port.c/h gain
 fman_port_rx_enabled().
@@ -44,14 +45,19 @@ int fman_pcd_port_recover(struct fman_pcd *pcd, u8 port_id)
 
 RECOVERY_OPT_IN = """\
 /*
- * F-356 (W4-2, specs/w4-port-recovery-spec.md): FE workspace recovery is
- * off by default and then keeps the F-291 cold-boot refusal with no
- * hardware access. Port stop plus INV0 quiescence is not board-proven yet.
+ * F-356 (W4-2, specs/w4-port-recovery-spec.md): FE workspace recovery, run
+ * only from the fe_recover debugfs node. fe_port_recover=0 refuses it with no
+ * hardware access.
  */
-static bool fman_pcd_fe_port_recover_enable;
+static bool fman_pcd_fe_port_recover_enable = true;
 module_param_named(fe_port_recover, fman_pcd_fe_port_recover_enable, bool, 0600);
 MODULE_PARM_DESC(fe_port_recover,
-\t\t "Lab only: allow debugfs FE workspace recovery (W4-2); 0=refuse, cold boot required.");
+\t\t "Allow debugfs FE workspace recovery (default: 1); 0=refuse, cold boot required.");
+
+static bool fman_pcd_fe_recover_inject;
+module_param_named(fe_recover_inject, fman_pcd_fe_recover_inject, bool, 0600);
+MODULE_PARM_DESC(fe_recover_inject,
+\t\t "Lab only: let debugfs mark a healthy port as depleted (default: 0).");
 
 #define FMAN_FPM_EXTC_INV0\t0x80000000U\t/* RM 5.7.3.14 bit 0 */
 #define FMAN_FPM_PS_STL\t\t0x00800000U\t/* RM 5.7.3.25 FMFP_PSn bit 8 */
@@ -268,7 +274,8 @@ static int fman_pcd_port_recover_inject(struct fman_pcd *pcd, u8 port_id)
 
 \tif (!pcd || port_id < 0x08 || port_id >= 0x28)
 \t\treturn -EINVAL;
-\tif (!READ_ONCE(fman_pcd_fe_port_recover_enable))
+\tif (!READ_ONCE(fman_pcd_fe_port_recover_enable) ||
+\t    !READ_ONCE(fman_pcd_fe_recover_inject))
 \t\treturn -EOPNOTSUPP;
 \tmutex_lock(&pcd->fe_lock);
 \terr = fman_pcd_fe_recover_own(pcd, port_id, &ws);
@@ -412,7 +419,7 @@ def apply(root: Path) -> None:
             sources[rel] = replace_once(sources[rel], old, new, f"{rel.name}: {label}")
     for rel, text in sources.items():
         (root / rel).write_text(text)
-    print(f"### {MARK}: opt-in FE workspace recovery (default off) applied")
+    print(f"### {MARK}: FE workspace recovery (default on) applied")
 
 
 if __name__ == "__main__":
