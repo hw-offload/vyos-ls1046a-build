@@ -33,9 +33,15 @@ typedef uint64_t u64;
 #define EXPORT_SYMBOL_GPL(x)
 #define MODULE_PARM_DESC(n, d)
 static bool *opt_in;
+static bool *opt_inject;
 #define module_param_named(name, var, type, perm)                          \
-	static void __attribute__((constructor)) opt_in_ctor(void)         \
-	{ opt_in = &(var); }
+	static void __attribute__((constructor)) opt_ctor_##name(void)         \
+	{                                                                   \
+		if (!strcmp(#name, "fe_recover_inject"))                  \
+			opt_inject = &(var);                               \
+		else                                                        \
+			opt_in = &(var);                                    \
+	}
 
 static unsigned int warnings __attribute__((unused));
 static unsigned int errors __attribute__((unused));
@@ -254,6 +260,8 @@ static void setup(void)
 	put_be32(PAGE_OFF + FMAN_PP_FE_DEPL_CNT_OFF, 7);
 	memcpy(snapshot, muram, sizeof(muram));
 	*opt_in = true;
+	if (opt_inject)
+		*opt_inject = true;
 }
 
 static void expect_untouched(void)
@@ -323,11 +331,18 @@ static void refuse_early(int want)
 int main(void)
 {
 	if (!opt_in) {
-		fprintf(stderr, "FAIL: no opt-in fman_pcd fe_port_recover parameter; recovery is permanently refused\n");
+		fprintf(stderr, "FAIL: no fman_pcd fe_port_recover parameter; recovery is permanently refused\n");
 		return 1;
 	}
 
-	/* T1: default off, the F-291 cold-boot refusal, no hardware access. */
+	/* T1: on by default; off is the F-291 cold-boot refusal, no hardware access. */
+	assert(*opt_in);
+	/* Injection has a switch of its own, off by default. */
+	assert(opt_inject && !*opt_inject);
+	setup();
+	*opt_inject = false;
+	expect_rc(-EOPNOTSUPP, fman_pcd_port_recover_inject(&the_pcd, PORT));
+	expect_untouched();
 	setup();
 	*opt_in = false;
 	expect_refused(-EOPNOTSUPP, false);
