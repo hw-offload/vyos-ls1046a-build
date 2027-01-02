@@ -125,9 +125,10 @@ static void fdo_tnl_test_refuses_dynamic_fields(struct kunit *test)
 	p.dynamic_df = true;
 	fdo_tnl_expect_refused(test, &p, FDO_TNL_DYNAMIC_DF);
 
+	/* 0x44 copies the traffic class of a carried IPv4 packet itself */
 	fdo_tnl_p_4in6(&p);
-	p.inherit_flowlabel = true;
-	fdo_tnl_expect_refused(test, &p, FDO_TNL_INHERIT_FLOWLABEL);
+	p.inherit_tos = true;
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check(&p), FDO_TNL_OK);
 
 	fdo_tnl_p_4in6(&p);
 	p.ext_hdr = true;
@@ -322,7 +323,138 @@ static void fdo_tnl_test_mtu_rule(struct kunit *test)
 				    fdo_tnl_mtu_cases[i].ok, "row %u", i);
 }
 
+/* The MSS of a SYN: default without the option, 0 for options that do not parse. */
+static void fdo_tnl_test_mss_parse(struct kunit *test)
+{
+	static const struct { u8 len, opt[12]; u16 want; } c[] = {
+		{ 0, {}, 536 },
+		{ 4, { 2, 4, 0x05, 0x8c }, 1420 },
+		{ 12, { 1, 1, 4, 2, 2, 4, 0x05, 0xa0, 3, 3, 7, 0 }, 1440 },
+		{ 8, { 1, 3, 3, 7, 0, 2, 4, 9 }, 536 },	/* EOL ends the list */
+		{ 4, { 2, 3, 0x05, 0x8c }, 0 },
+		{ 4, { 1, 2, 4, 5 }, 0 },
+		{ 4, { 8, 0, 0, 0 }, 0 },
+		{ 1, { 2 }, 0 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++)
+		KUNIT_EXPECT_EQ_MSG(test, fdo_mss_parse(c[i].opt, c[i].len, 536),
+				    c[i].want, "row %u", i);
+}
+
+static void fdo_tnl_test_flow_mtu(struct kunit *test)
+{
+	static const struct {
+		u8 type, decap, proto;
+		u16 checked;	/* size the gate already asked for */
+		unsigned int ingress, route, tcp_ip;
+		bool ok;
+		u16 want;
+	} c[] = {
+		/* not a tunnel flow, or no route MTU */
+		{ 0, 0, IPPROTO_TCP, 0, 1500, 1400, 0, true, 0 },
+		{ 2, 0, IPPROTO_UDP, 0, 1500, 0, 0, true, 0 },
+		/* encap: UDP must fit unchecked, TCP is checked with the header */
+		{ 2, 0, IPPROTO_UDP, 0, 1500, 1480, 0, false, 0 },
+		{ 2, 0, IPPROTO_UDP, 0, 1500, 1508, 0, true, 0 },
+		{ 2, 0, IPPROTO_TCP, 0, 1500, 1508, 0, true, 0 },
+		{ 2, 0, IPPROTO_TCP, 1500, 1500, 1480, 1480, true, 1500 },
+		{ 1, 0, IPPROTO_TCP, 1500, 1500, 1460, 1460, true, 1500 },
+		{ 1, 0, IPPROTO_TCP, 1500, 1500, 1300, 1300, true, 1340 },
+		{ 1, 0, IPPROTO_TCP, 0, 1500, 1300, 1300, true, 1340 },
+		/* the segments must be known to fit */
+		{ 2, 0, IPPROTO_TCP, 1500, 1500, 1480, 0, false, 1500 },
+		{ 2, 0, IPPROTO_TCP, 1500, 1500, 1480, 1481, false, 1500 },
+		{ 1, 0, IPPROTO_TCP, 0, 1500, 1460, 1500, false, 0 },
+		/* too small to check: never keep the larger size */
+		{ 1, 0, IPPROTO_TCP, 1500, 1500, 1200, 1200, false, 1500 },
+		/* decap: 1508 admitted - 20 or 40 B */
+		{ 0, 2, IPPROTO_UDP, 0, 1500, 1488, 0, true, 0 },
+		{ 0, 2, IPPROTO_TCP, 0, 1500, 1487, 0, false, 0 },
+		{ 0, 1, IPPROTO_UDP, 0, 1500, 1468, 0, true, 0 },
+		{ 0, 1, IPPROTO_UDP, 0, 1500, 1467, 0, false, 0 },
+		{ 0, 1, IPPROTO_TCP, 0, 9000, 1500, 0, false, 0 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(c); i++) {
+		struct fdo_flow_key k = {
+			.tnl_type = c[i].type, .tnl_decap = c[i].decap,
+			.l4_proto = c[i].proto, .egress_mtu = c[i].checked,
+			.tnl_hdr_len = c[i].type == 1 ? 40 : 20,
+		};
+
+		KUNIT_EXPECT_EQ_MSG(test, fdo_tnl_flow_mtu_ok(&k, c[i].ingress,
+							      c[i].route, c[i].tcp_ip),
+				    c[i].ok, "row %u", i);
+		KUNIT_EXPECT_EQ_MSG(test, (u16)k.egress_mtu, c[i].want, "row %u", i);
+	}
+}
+
+/* Byte order of fdo_hw_tnl_attach_locked()'s extracts. */
+static void fdo_tnl_test_strip_key(struct kunit *test)
+{
+	struct fdo_flow_key k = {
+		.l4_proto = IPPROTO_TCP, .sport = htons(0x1234),
+		.dport = htons(0x5678), .vlan_ingress_vid = 0x0abc,
+		.pppoe_sid = 0x0def,
+	};
+	u8 b[FDO_FE_KEY_SIZE_TNL], w[FDO_FE_KEY_SIZE_TNL] = {};
+
+	memset(k.src_ip, 0xa1, 16);
+	memset(k.dst_ip, 0xa2, 16);
+	memset(k.tnl_remote, 0xb1, 16);
+	memset(k.tnl_local, 0xb2, 16);
+	w[40] = IPPROTO_TCP;
+	memcpy(&w[41], ((const u8 []){ 0x12, 0x34, 0x56, 0x78, 0x0a, 0xbc, 0x0d, 0xef }), 8);
+	w[49] = 0x45;			/* outer IPv4 without options */
+
+	k.tnl_decap = 2;
+	memset(&w[0], 0xb1, 4);
+	memset(&w[4], 0xb2, 4);
+	memset(&w[8], 0xa1, 16);
+	memset(&w[24], 0xa2, 16);
+	fdo_fe_build_key_tnl(&k, b);
+	KUNIT_EXPECT_MEMEQ(test, b, w, sizeof(w));
+
+	k.tnl_decap = 1;
+	memset(&w[0], 0xb1, 16);
+	memset(&w[16], 0xb2, 16);
+	memset(&w[32], 0xa1, 4);
+	memset(&w[36], 0xa2, 4);
+	w[49] = 0x45 & 0xbe;		/* inner IPv4 without options, masked */
+	KUNIT_EXPECT_EQ(test, w[49], IPPROTO_IPIP & 0xbe);
+	fdo_fe_build_key_tnl(&k, b);
+	KUNIT_EXPECT_MEMEQ(test, b, w, sizeof(w));
+}
+
+static void fdo_tnl_test_decap_check(struct kunit *test)
+{
+	struct fdo_tnl_params p;
+
+	/* Fields of the header this end would write do not hold decap back. */
+	fdo_tnl_p_6in4(&p);
+	p.ttl = 0;
+	p.inherit_tos = true;
+	p.dynamic_df = true;
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check_decap(&p), FDO_TNL_OK);
+	KUNIT_EXPECT_NE(test, fdo_tnl_check(&p), FDO_TNL_OK);
+	p.dst.v4 = 0;
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check_decap(&p), FDO_TNL_WILDCARD);
+	fdo_tnl_p_4in6(&p);
+	p.ext_hdr = true;
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check_decap(&p), FDO_TNL_OK);
+	p.dscp_copy = true;
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check_decap(&p), FDO_TNL_DSCP_COPY);
+	KUNIT_EXPECT_EQ(test, fdo_tnl_check_decap(NULL), FDO_TNL_BAD_MODE);
+}
+
 static struct kunit_case fdo_tunnel_cases[] = {
+	KUNIT_CASE(fdo_tnl_test_flow_mtu),
+	KUNIT_CASE(fdo_tnl_test_mss_parse),
+	KUNIT_CASE(fdo_tnl_test_strip_key),
+	KUNIT_CASE(fdo_tnl_test_decap_check),
 	KUNIT_CASE(fdo_tnl_test_6in4_template),
 	KUNIT_CASE(fdo_tnl_test_4in6_template),
 	KUNIT_CASE(fdo_tnl_test_short_buffer),

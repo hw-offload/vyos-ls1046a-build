@@ -534,16 +534,20 @@ else
     record_ok 'VPP owns no configured FDO port'
 fi
 
-for dev in "${FDO_PORTS[@]}"; do
-    # Physical ingress FMan hwport IDs; must match vyos-1x-031 set_fdo_offload().
-    case "$dev" in
-        eth0) port_hex=0x0c ;;
-        eth1) port_hex=0x0d ;;
-        eth2) port_hex=0x09 ;;
-        eth3) port_hex=0x10 ;;
-        eth4) port_hex=0x11 ;;
-        *)    port_hex='' ;;
+# FMan RX port of an interface, from its device-tree MAC node (names follow the
+# front panel only after VyOS renames them); matches set_fdo_offload().
+fdo_port_hex() {
+    case "$(basename "$(readlink -f "/sys/class/net/$1/device/of_node")")" in
+        ethernet@e2000) echo 0x09 ;;
+        ethernet@e8000) echo 0x0c ;;
+        ethernet@ea000) echo 0x0d ;;
+        ethernet@f0000) echo 0x10 ;;
+        ethernet@f2000) echo 0x11 ;;
     esac
+}
+
+for dev in "${FDO_PORTS[@]}"; do
+    port_hex=$(fdo_port_hex "$dev")
     if [ -z "$port_hex" ]; then
         record_fail "$dev is not a supported FDO transit port"
         continue

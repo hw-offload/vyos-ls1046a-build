@@ -26,9 +26,9 @@ static bool fdo_vlan_disable_incomplete;
 static bool fdo_bridge_disable_incomplete;
 static bool allow_module_get = true;
 static bool bridge_paused;
-static int module_refs, routed_calls, bridge_calls, bridge_kicks;
+static int module_refs, routed_calls, bridge_calls, mc_calls, bridge_kicks;
 static int legacy_reengages;
-static int routed_result, bridge_result;
+static int routed_result, bridge_result, mc_result;
 static int bridge_all_calls, bridge_all_result;
 static u8 fdo_hw_port_family[256];
 static pthread_mutex_t param_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -101,6 +101,13 @@ static int fdo_flow_vlan_flush(void)
 	assert(!fdo_vlan_offload && bridge_paused);
 	routed_calls++;
 	return routed_result;
+}
+
+static int fdo_mc_vlan_flush(void)
+{
+	assert(!fdo_vlan_offload && bridge_paused);
+	mc_calls++;
+	return mc_result;
 }
 
 static int fdo_bridge_vlan_flush(void)
@@ -191,7 +198,7 @@ int main(void)
 	fdo_hw_port_family[0x10] = 1;
 	rc = fdo_vlan_offload_set("N", &kp);
 	assert(rc == 0 && !fdo_vlan_offload && !bridge_paused);
-	assert(routed_calls == 1 && bridge_calls == 1);
+	assert(routed_calls == 1 && bridge_calls == 1 && mc_calls == 1);
 	assert(!legacy_reengages && !module_refs);
 
 	assert(fdo_vlan_offload_set("Y", &kp) == 0 && fdo_vlan_offload);
@@ -210,6 +217,15 @@ int main(void)
 	assert(fdo_vlan_offload_set("Y", &kp) == -EBUSY && !fdo_vlan_offload);
 	bridge_result = 0;
 	assert(fdo_vlan_offload_set("N", &kp) == 0);
+	assert(fdo_vlan_offload_set("Y", &kp) == 0 && fdo_vlan_offload);
+
+	/* A multicast group left with VLAN members holds the switch too. */
+	mc_result = -EBUSY;
+	assert(fdo_vlan_offload_set("N", &kp) == -EBUSY);
+	assert(!fdo_vlan_offload && bridge_paused);
+	assert(fdo_vlan_offload_set("Y", &kp) == -EBUSY && !fdo_vlan_offload);
+	mc_result = 0;
+	assert(fdo_vlan_offload_set("N", &kp) == 0 && !bridge_paused);
 	assert(fdo_vlan_offload_set("Y", &kp) == 0 && fdo_vlan_offload);
 
 	assert(fdo_vlan_offload_set("invalid", &kp) == -EINVAL);

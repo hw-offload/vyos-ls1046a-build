@@ -239,6 +239,27 @@ static void fdo_hw_l2_fq_put(u32 fqid, int out_ifindex)
 
 static unsigned long fdo_hw_get_enq_fe_off(void) { return 1; }
 
+/* W3-5: bridged replication roots (tests/test_w3_5_bridged.py has the rest). */
+#define FMAN_PCD_FE_OWNER_MC 5
+struct fman_pcd_mc_member { u32 tx_fqid; };
+enum fdo_l2_mc_op { FDO_L2_MC_ADD, FDO_L2_MC_DEL, FDO_L2_MC_FORGET };
+static int mc_add_result, mc_withdrawn, mc_forgotten;
+static int fman_pcd_fe_mc_root_add(struct fman *fm, u8 port, u8 table_idx,
+				   const u8 *key, u8 len,
+				   const struct fman_pcd_mc_member *m,
+				   unsigned int n, u64 token)
+{
+	/* Every TX FQ is held before the chain can enqueue to it. */
+	assert(hardware.lock.held && !table_idx && l2_fq_users == (int)n);
+	return mc_add_result;
+}
+static int fdo_bridge_mc_withdraw(u8 port, int ifindex, bool tagged_only)
+{
+	mc_withdrawn++;
+	return 0;
+}
+static void fdo_bridge_mc_forget(u8 port) { mc_forgotten++; }
+
 static int fdo_bridge_fe_action(const u8 *key, u32 fqid, unsigned long off,
 				u8 act, u16 vid,
 				struct fman_pcd_fe_flow_action *action)
@@ -278,7 +299,8 @@ static int fman_pcd_fe_flow_del_identified(struct fman *fm, u8 port,
 					  u64 token)
 {
 	assert(fm == &fman && port == 0x10 && len == FMAN_PCD_FE_L2_DA_KEY_SIZE);
-	assert(hardware.lock.held && owner == FMAN_PCD_FE_OWNER_FDO && token);
+	assert(hardware.lock.held && token);
+	assert(owner == FMAN_PCD_FE_OWNER_FDO || owner == FMAN_PCD_FE_OWNER_MC);
 	deletes++;
 	if (delete_result)
 		return delete_result;
@@ -578,6 +600,28 @@ int main(void)
 	u8 key[FMAN_PCD_FE_L2_DA_KEY_SIZE] = { 10 };
 	struct fdo_bridge_rec *r;
 	int before_adds;
+
+	struct fman_pcd_mc_member mc[3] = { { 1 }, { 2 }, { 3 } };
+	int mc_oif[3] = { 3, 4, 7 };
+
+	/* A replication root holds its TX FQs exactly while it can use them. */
+	l2_fq_users = 0;
+	assert(!fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 3, 9, FDO_L2_MC_ADD) && l2_fq_users == 3);
+	delete_result = -ETIMEDOUT;
+	assert(fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 3, 9, FDO_L2_MC_DEL) == -ETIMEDOUT && l2_fq_users == 3);
+	delete_result = -ENOENT;
+	assert(!fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 3, 9, FDO_L2_MC_DEL) && !l2_fq_users);
+	delete_result = 0;
+	mc_add_result = -ENOMEM;
+	assert(fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 3, 9, FDO_L2_MC_ADD) == -ENOMEM && !l2_fq_users);
+	mc_add_result = 0;
+	assert(!fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 2, 9, FDO_L2_MC_ADD) && l2_fq_users == 2);
+	l2_available = false;
+	assert(fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 2, 9, FDO_L2_MC_DEL) == -ENODEV && l2_fq_users == 2);
+	assert(!fdo_hw_l2_mc_root(0x10, key, mc, mc_oif, 2, 9, FDO_L2_MC_FORGET) && !l2_fq_users);
+	l2_available = true;
+	assert(!hardware.lock.held);
+	deletes = 0;
 
 	/* Manual debugfs records are not in the bridge withdrawal list. */
 	fdo_bridge_offload = false;

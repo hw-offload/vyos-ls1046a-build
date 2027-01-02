@@ -106,7 +106,7 @@ def test_bridge_admission_is_fail_closed_while_not_ready():
     hw = HW.read_text()
 
     member = section(
-        bridge, "static bool fdo_bridge_member_ok(", "\nstatic bool fdo_bridge_user_mac("
+        bridge, "bool fdo_bridge_member_ok(", "\nstatic bool fdo_bridge_user_mac("
     )
     flow = section(bridge, "static bool fdo_bridge_flow_ok(", "\nstatic struct fdo_bridge_own")
     family = section(hw, "u8 fdo_hw_port_family_mask(", "\n\nbool fdo_hw_port_is_l2(")

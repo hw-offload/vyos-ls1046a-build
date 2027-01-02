@@ -146,7 +146,7 @@ struct fdo_flow_key {
 	u8 nat_dst_ip[16];
 	u8 tnl_type, tnl_outer_l3;
 	u32 tnl_ifindex;
-	u8 tnl_remote[16];
+	u8 tnl_remote[16], tnl_local[16], tnl_decap;
 	u8 next_hop_mac[ETH_ALEN];
 	u8 n_bond_peers;
 	u32 bond_peer_iifs[FDO_MAX_BOND_PEERS];
@@ -276,6 +276,7 @@ static void fdo_policy_note_unresolved(u32 count, bool identity_lost)
 }
 
 #include "fdo_retire_flush_body.h"
+#define fdo_flow_key_is_tnl(k) ((k)->tnl_type || (k)->tnl_decap)
 #include "fdo_retire_workers_body.h"
 
 static void reset_state(void)

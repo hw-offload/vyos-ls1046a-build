@@ -19,7 +19,8 @@ def test_replace_echo_skip_before_lock(tmp_path):
     start = src.index("static bool fdo_flow_cookie_unsettled(")
     end_fn = src.index("static bool fdo_flow_replace_echo_unlocked(", start)
     end = src.index("\n}\n", end_fn) + 3
-    body = src[start:end]
+    helper = src.index("static bool fdo_tnl_block_installs(")
+    body = src[helper:src.index("\n}\n", helper) + 3] + "\n" + src[start:end]
 
     cb = src[src.index("int fdo_flow_offload_setup_tc_block_cb("):]
     cb = cb[:cb.index("\n}\n") + 3]

@@ -254,19 +254,14 @@ def check_fdo_integration():
     fdo_hw = (ROOT / "kernel/fdo/oot-modules/fdo/fdo_hw.c").read_text()
 
     assert "static bool fdo_punt_rate_enable;" in fdo_hw
-    enable_setter = re.search(
-        r"static int fdo_punt_rate_enable_set\(.*?^\}",
-        fdo_hw,
-        re.DOTALL | re.MULTILINE,
-    )
-    assert enable_setter
-    assert "if (requested)\n\t\treturn -EOPNOTSUPP;" in enable_setter.group(0)
     assert "fdo_hw_fe_engage_locked(h, p, profile)" in fdo_hw
     assert "fdo_hw_fe_engage_locked(h, p, FMAN_PCD_FE_PROFILE_ROUTED)" in fdo_hw
     assert "fman_pcd_fe_engage_routed_punt" in fdo_hw
     assert "fman_pcd_fe_set_miss_plcr" not in fdo_hw
     assert "fman_pcd_fe_punt_read_counters" in fdo_hw
     assert "module_param_cb(punt_rate_stats" in fdo_hw
+    assert "punt_rate_validate" not in fdo_hw
+    assert "fman_pcd_fe_punt_set_rate" in fdo_hw
 
 
 def test_fdo_punt_policer_is_opt_in_and_counted():
@@ -278,28 +273,29 @@ PUNT_PARAMS_HARNESS = r"""
 #include <stdbool.h>
 #include <stdio.h>
 typedef unsigned int u32;
-#define FDO_SEC_PLCR_RATE_MIN 1U
-#define FDO_SEC_PLCR_RATE_MAX 14880952U
-#define FDO_SEC_PLCR_BURST_MIN 1U
-#define FDO_SEC_PLCR_BURST_MAX 2048U
+#define FDO_PUNT_PLCR_RATE_MIN 1U
+#define FDO_PUNT_PLCR_RATE_MAX 14880952U
+#define FDO_PUNT_PLCR_BURST_MIN 1U
+#define FDO_PUNT_PLCR_BURST_MAX 65536U
 static int warned;
 #define fdo_pr_warn(...) (warned++, printf(__VA_ARGS__))
+#define fdo_pr_info fdo_pr_warn
 %s
 static bool run(bool on, u32 cir, u32 pir, u32 cbs, u32 pbs)
 {
-	fdo_punt_rate_validate = on;
+	fdo_punt_rate_enable = on;
 	fdo_punt_rate_cir = cir; fdo_punt_rate_pir = pir;
 	fdo_punt_rate_cbs = cbs; fdo_punt_rate_pbs = pbs;
 	warned = 0;
 	fdo_punt_rate_params_init();
 	assert(warned == on);
-	return fdo_punt_rate_validate;
+	return fdo_punt_rate_enable;
 }
 int main(void)
 {
-	assert(!fdo_punt_rate_enable && !fdo_punt_rate_validate);
+	assert(!fdo_punt_rate_enable);
 	assert(fdo_punt_rate_pir == 195312 && fdo_punt_rate_cir == 97656);
-	assert(fdo_punt_rate_cbs == 1024 && fdo_punt_rate_pbs == 2048);
+	assert(fdo_punt_rate_cbs == 8192 && fdo_punt_rate_pbs == 16384);
 	assert(run(true, 97656, 195312, 1024, 2048));
 	assert(run(true, 2, 2, 1, 2));
 	assert(!run(false, 97656, 195312, 1024, 2048));
@@ -308,21 +304,21 @@ int main(void)
 	assert(!run(true, 2, 14880953, 1, 2));
 	assert(!run(true, 2, 2, 0, 2));
 	assert(!run(true, 2, 2, 1, 0));
-	assert(!run(true, 2, 2, 1, 2049));
-	assert(!run(true, 2, 2, 2049, 2));
+	assert(!run(true, 2, 2, 1, 65537));
+	assert(!run(true, 2, 2, 65537, 2));
 	return 0;
 }
 """
 
 
-def test_punt_validation_switch_is_load_time_and_checked(tmp_path):
+def test_punt_switch_is_load_time_and_checked(tmp_path):
     fdo_hw = (ROOT / "kernel/fdo/oot-modules/fdo/fdo_hw.c").read_text()
-    assert "module_param_named(punt_rate_validate, fdo_punt_rate_validate, bool, 0444);" in fdo_hw
+    assert "module_param_named(punt_rate_enable, fdo_punt_rate_enable, bool, 0444);" in fdo_hw
     init = fdo_hw[fdo_hw.index("int fdo_hw_init(void)\n{"):]
     assert init.index("fdo_punt_rate_params_init();") < init.index("fdo_hw_pcd_bringup();")
 
     variables = re.findall(r"^static (?:bool|unsigned int) fdo_punt_rate_\w+(?: = \d+)?;$", fdo_hw, re.M)
-    assert len(variables) == 6
+    assert len(variables) == 5
     checker = re.search(r"^static void fdo_punt_rate_params_init\(void\)\n\{.*?^\}", fdo_hw, re.S | re.M)
     assert checker
     source = tmp_path / "punt.c"

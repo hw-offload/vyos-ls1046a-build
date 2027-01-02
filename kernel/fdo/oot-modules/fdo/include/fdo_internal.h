@@ -148,6 +148,11 @@ int  fdo_hw_oif_fqid_cached(u32 ifindex, u32 *fqid);
 int fdo_hw_l2_record(u8 hw_port_id, const u8 *key, u32 fqid, u8 act,
 		      u16 vid, u64 fe_token, int out_ifindex, bool add);
 void fdo_hw_l2_fq_put(u32 fqid, int out_ifindex);
+struct fman_pcd_mc_member;
+enum fdo_l2_mc_op { FDO_L2_MC_ADD, FDO_L2_MC_DEL, FDO_L2_MC_FORGET };
+int fdo_hw_l2_mc_root(u8 hw_port_id, const u8 *key,
+		      const struct fman_pcd_mc_member *m, const int *oif,
+		      unsigned int n, u64 token, enum fdo_l2_mc_op op);
 int fdo_hw_l2_record_hits(u8 hw_port_id, const u8 *key, u64 fe_token,
 			   u64 *pkts, u64 *bytes_out);
 bool fdo_hw_port_is_l2(u8 hw_port_id);
@@ -167,6 +172,7 @@ int  fdo_bridge_dev_quiesce(u8 hw_port_id, int ifindex);
 int  fdo_flow_port_withdraw(u8 hw_port_id, int ifindex);
 bool fdo_flow_has_port_orphan(u8 hw_port_id, int ifindex);
 bool fdo_flow_policy_admission_fenced(void);
+void fdo_flow_bridge_vlan_change(struct net_device *dev);	/* rtnl held */
 
 /*
  * CR-012: warms this port's no-confirm egress TX FQ cache. MUST be called
@@ -244,6 +250,11 @@ struct fdo_hw_pcd *fdo_hw_pcd_get(void);
 struct fman;
 struct fman *fdo_hw_get_fman(void);
 
+#define FDO_PUNT_PLCR_ID		1U
+#define FDO_PUNT_PLCR_RATE_MIN		1U
+#define FDO_PUNT_PLCR_RATE_MAX		14880952U
+#define FDO_PUNT_PLCR_BURST_MIN		1U
+#define FDO_PUNT_PLCR_BURST_MAX		65536U
 #define FDO_SEC_PLCR_ID			2U
 #define FDO_SEC_PLCR_DEFAULT_CIR	740000U
 #define FDO_SEC_PLCR_DEFAULT_PIR	1060000U
@@ -491,6 +502,13 @@ int  fdo_hw_flow_preflight(const struct fdo_flow_key *key,
                            u32 oif, u32 action_flags,
                            enum fdo_hw_dir dir);
 int  fdo_hw_flow_family_ok(u8 hw_port_id, const struct fdo_flow_key *key);
+bool fdo_hw_transit_enabled(void);
+u8   fdo_hw_get_tnl_class(u8 hw_port_id, u8 tnl_decap);
+bool fdo_hw_tnl_ensure(u8 hw_port_id);
+void fdo_hw_tnl_resync(void);
+int fdo_hw_g4_esp_takeover(u8 hw_port_id, u8 *class_idx_out);
+void fdo_hw_g4_esp_release(u8 hw_port_id);
+int fdo_flow_transit_esp_flush(u8 hw_port_id);
 int fdo_hw_flow_policy_snapshot(u64 *seq);
 bool fdo_hw_flow_policy_current(const struct fdo_flow_key *key);
 /* Successful begin holds the PCD mutex and an FDO module reference. */
@@ -774,9 +792,20 @@ u8     nat_flags; /* FDO_NATF_* bits from <uapi/linux/fdo/fdo.h> */
 	u8     tnl_hdr_len;
 	u8     tnl_outer_l3;
 	u8     tnl_hdr[40];	/* FDO_TNL_V6_HDR_LEN */
+	bool   tnl_inherit_tc;	/* 4in6 insert copies the carried DSCP */
 	u32    tnl_ifindex;
 	u8     tnl_remote[16];
+	/* W3-3: the record strips the outer header of an ingress tunnel packet,
+	 * 1 = 4o6, 2 = 6o4 (F-366). Never set together with tnl_type. The outer
+	 * packet goes from tnl_remote to tnl_local; both are FE key bytes then. */
+	u8     tnl_decap;
+	u8     tnl_local[16];
 } __packed;
+
+static inline bool fdo_flow_key_is_tnl(const struct fdo_flow_key *k)
+{
+	return k->tnl_type || k->tnl_decap;
+}
 
 /*
  * A14: does a stored flow follow the neighbour (@l3_proto, @ifindex, @ip)?
@@ -1384,6 +1413,8 @@ return l3_proto == FDO_FLOW_L3_IPV6 ? 16 : 4;
 #define FDO_FE_KEY_SIZE_DUAL 50
 /* F-323 (G4): 49-byte secondary UDP class key (family+v4+v6+ports+vlan+pppoe). */
 #define FDO_FE_KEY_SIZE_G4_UDP 49
+/* W3-3: strip class key, outer pair + inner 5-tuple + ingress VID + PPPoE SID. */
+#define FDO_FE_KEY_SIZE_TNL 50
 /* F-243 (2026-09-06): silicon family byte = L3 header byte 0 masked
  * 0xF0 = the IP-version nibble shifted: v4 0x45->0x40, v6 0x60->0x60.
  * Live-captured on .185; the earlier 0x00 values made every record miss on
@@ -1396,6 +1427,8 @@ void fdo_fe_build_key_dual(const struct fdo_flow_key *key,
 			   u8 k[FDO_FE_KEY_SIZE_DUAL]);
 void fdo_fe_build_key_g4_udp(const struct fdo_flow_key *key,
 			     u8 k[FDO_FE_KEY_SIZE_G4_UDP]);
+void fdo_fe_build_key_tnl(const struct fdo_flow_key *key,
+			  u8 k[FDO_FE_KEY_SIZE_TNL]);
 
 /*
  * X2 NATPT lab probe (specs/x2-nat64-probe-abi.md): one UDP flow through
@@ -1446,26 +1479,9 @@ bool fdo_flow_neigh_mac_changed(struct net_device *dev, const u8 *dst_ip,
 #define FDO_IPSEC_MAX_IN_MTU	1778U	/* 2048 - 128 headroom - 14 ETH - 128 ESP */
 #define FDO_IPSEC_MAX_WAN_MTU	1902U	/* 2048 - 128 headroom - 14 ETH - 4 VLAN */
 
-/*
- * W1-8 transport mode: the frame's own IP header as the SEC's ESP Transport
- * protocol (PROTID 01h) needs it per frame in DPOVRD (SEC RM tables 9-13/9-14).
- * The bound is the vendor's measured FMan parser reach for SEC output on an
- * O/H port; it also fits DPOVRD's 8-bit IP Header Length.
- */
-#define FDO_XFRM_TRS_HDR_MAX	128U
-
-struct fdo_xfrm_trs_hdr {
-	u8 len;		/* bytes kept ahead of ESP, IPv4 options / IPv6 ext. headers included */
-	u8 nh_off;	/* NH OFFSET: 1 for the fixed header's byte, else its offset / 8 */
-	u8 nexthdr;	/* the byte at that offset */
-};
-
 struct xfrm_state;
 struct caam_esp_params;
 int  fdo_xfrm_mode_check(const struct xfrm_state *x, bool transport);
-int  fdo_xfrm_trs_hdr(const u8 *iph, unsigned int len, u8 family, bool encap,
-		      struct fdo_xfrm_trs_hdr *h);
-u32  fdo_xfrm_trs_dpovrd(const struct fdo_xfrm_trs_hdr *h, bool encap);
 int  fdo_xfrm_params(const struct xfrm_state *x, struct caam_esp_params *p);
 void fdo_xfrm_attach(void);
 struct flow_offload_tuple;
@@ -1502,6 +1518,42 @@ int  fdo_bridge_init(void);
 void fdo_bridge_exit(void);
 void fdo_bridge_kick(void);
 void fdo_bridge_forget_port(u8 hw_port_id);
+/* fdo_bridge.c helpers for fdo_bridge_mc.c; rtnl held. */
+bool fdo_bridge_member_ok(struct net_device *dev, struct net_device *br,
+			  u8 *port);
+bool fdo_bridge_vid(struct net_device *br, struct net_device *in, u16 tci,
+		    u16 *vid);
+bool fdo_bridge_vlan_ok(struct net_device *in, struct net_device *out,
+			u16 vid, u16 tci, bool *out_tagged);
+bool fdo_bridge_in_has_vif(struct net_device *in, u16 tci);
+bool fdo_bridge_mc_base_ok(struct net_device *br, struct net_device *in,
+			   u8 fam, u8 *iport);
+void fdo_bridge_mc_kick(unsigned long delay);
+int fdo_bridge_mc_revoke(void);		/* takes rtnl */
+
+/*
+ * Run @dw within @delay. mod_delayed_work() would also push back a run that is
+ * already due earlier, so a steady flow of kicks could hold the work off for
+ * good. The timer of a work queued without a delay is in the past.
+ */
+static inline void fdo_kick_delayed_work(struct workqueue_struct *wq,
+					 struct delayed_work *dw,
+					 unsigned long delay)
+{
+	if (delay && delayed_work_pending(dw) &&
+	    time_before_eq(READ_ONCE(dw->timer.expires), jiffies + delay))
+		return;
+	mod_delayed_work(wq, dw, delay);
+}
+/* fdo_bridge_mc.c (W3-5). All but learn and stats: under fdo_bridge_lock. */
+void fdo_bridge_mc_learn(const struct sk_buff *skb, struct net_device *in,
+			 struct net_device *out, u16 tci);
+bool fdo_bridge_mc_reconcile(void);
+int fdo_bridge_mc_withdraw(u8 hw_port_id, int ifindex, bool tagged_only);
+void fdo_bridge_mc_unlearn(void);
+void fdo_bridge_mc_forget(u8 hw_port_id);
+int fdo_bridge_mc_members(const int *count, unsigned int s, bool *joined);
+int fdo_bridge_mc_stats(char *buf, int size);
 enum fman_pcd_fe_profile fdo_bridge_port_profile(struct net_device *dev);
 bool fdo_bridge_port_wants_l2_class(struct net_device *dev);
 int  fdo_bridge_sync_port_class(struct net_device *dev);
@@ -1521,12 +1573,16 @@ int  fdo_bridge_fe_action(const u8 *key, u32 egress_tx_fqid,
 			  struct fman_pcd_fe_flow_action *a);
 
 /* ------------------------------------------------------------------------- */
-/* fdo_mc.c — W3-5 multicast MFC/MDB intake (fdo.mc_offload, default off)    */
+/* fdo_mc.c — W3-5 multicast MFC/MDB intake (fdo.mc_offload, default on)     */
 /* ------------------------------------------------------------------------- */
 int  fdo_mc_init(void);
 void fdo_mc_exit(void);
 int  fdo_mc_dev_quiesce(u8 hw_port_id, int ifindex);	/* rtnl held */
 int  fdo_mc_policy_revoke(void);	/* takes rtnl; admission fenced */
+int  fdo_mc_vlan_flush(void);	/* takes rtnl; vlan_offload is 0 */
+bool fdo_mc_enabled(void);
+struct fdo_mc_key;
+bool fdo_mc_host_member(struct net_device *dev, const struct fdo_mc_key *k);
 void fdo_mc_recheck(void);		/* any context: reconcile roots now */
 
 /* ------------------------------------------------------------------------- */
@@ -1622,11 +1678,11 @@ bool fdo_port_stats_present(int ifindex);
 /* ------------------------------------------------------------------------- */
 /* fdo_tunnel.c - W3-3 6in4 (sit) / 4in6 (ip6tnl ipip6) classification       */
 /*                                                                            */
-/* Default off (tunnel_offload=0). When on, a flow whose ingress or egress   */
+/* tunnel_offload, default on. A flow whose ingress or egress                 */
 /* is a sit or ip6tnl netdev is classified and counted. Only an encap flow  */
 /* delivered with FLOW_ACTION_TUNNEL_ENCAP and the underlay REDIRECT/ETH    */
 /* mangles, that passes every rule, is offloaded with INSERT_L3_HDR (0x44,  */
-/* F-358). Decap (0x19 + soft-parser ECN/TTL punt) stays in software.       */
+/* F-358). Decap uses a strip class (F-366, 0x19) behind the parser's punts. */
 /* ------------------------------------------------------------------------- */
 #define FDO_TNL_V4_HDR_LEN	20
 #define FDO_TNL_V6_HDR_LEN	40
@@ -1645,7 +1701,6 @@ enum fdo_tnl_verdict {
 	FDO_TNL_INHERIT_TTL,
 	FDO_TNL_INHERIT_TOS,
 	FDO_TNL_DYNAMIC_DF,
-	FDO_TNL_INHERIT_FLOWLABEL,
 	FDO_TNL_EXT_HDR,
 	FDO_TNL_DSCP_COPY,
 	FDO_TNL_NESTED,
@@ -1653,7 +1708,7 @@ enum fdo_tnl_verdict {
 	FDO_TNL_HOLD_XFRM,
 	FDO_TNL_NO_EMITTER,
 	FDO_TNL_NO_PATH,	/* no TUNNEL_ENCAP: the kernel kept the tunnel dev */
-	FDO_TNL_DECAP_SOFTWARE,	/* decap never offloads (RFC 6040 punt unbuilt) */
+	FDO_TNL_DECAP_SOFTWARE,	/* no strip class on the port the tunnel arrives on */
 	FDO_TNL_TRANSIT,	/* outer proto 41/4 flow through this router */
 	FDO_TNL_COMBO,		/* NAT, VLAN, PPPoE or IPsec on a tunnel flow */
 	FDO_TNL_PATH_MISMATCH,	/* rule path disagrees with tunnel or underlay */
@@ -1670,7 +1725,6 @@ struct fdo_tnl_params {
 	bool df;
 	bool inherit_tos;
 	bool dynamic_df;
-	bool inherit_flowlabel;
 	bool ext_hdr;		/* ip6tnl encapsulation-limit destination option */
 	bool dscp_copy;		/* decap copies outer DSCP into the inner header */
 	bool foreign_encap;	/* FOU/GUE or collect_md */
@@ -1697,11 +1751,24 @@ struct fdo_tnl_path {
 	struct fdo_tnl_eth eth;
 	bool nh_v6;
 	u8 nh[16];
+	int dev_ifindex;	/* device the outer route leaves by */
+	unsigned int mtu;	/* of that route */
+};
+
+/* What is between that device and the port: one VLAN tag, one PPPoE session. */
+struct fdo_tnl_link {
+	struct net_device *port;
+	int session_ifindex;
+	u16 vid;
+	u16 sid;
+	u8 h_dest[ETH_ALEN];
+	u8 h_source[ETH_ALEN];
 };
 
 bool fdo_tnl_enabled(void);
 int fdo_flow_tunnel_flush(void);
 enum fdo_tnl_verdict fdo_tnl_check(const struct fdo_tnl_params *p);
+enum fdo_tnl_verdict fdo_tnl_check_decap(const struct fdo_tnl_params *p);
 int fdo_tnl_build_outer(const struct fdo_tnl_params *p, u8 *buf, size_t len);
 bool fdo_tnl_xfrm_allows(u32 policy_count, u8 policy_default);
 struct net;
@@ -1720,6 +1787,19 @@ bool fdo_tnl_params_match(const struct fdo_tnl_params *dev,
 unsigned int fdo_tnl_rx_max_ip(unsigned int mtu);
 bool fdo_tnl_mtu_ok(unsigned int ingress, unsigned int tunnel,
 		    unsigned int lower, unsigned int hdr_len);
+u16 fdo_tnl_checked_mtu(unsigned int tunnel, unsigned int lower,
+			unsigned int hdr_len);
+bool fdo_tnl_flow_mtu_ok(struct fdo_flow_key *key, unsigned int ingress,
+			 unsigned int route, unsigned int tcp_ip);
+
+/* ------------------------------------------------------------------------- */
+/* fdo_mss.c - the segment size a TCP connection agreed on                    */
+/* ------------------------------------------------------------------------- */
+struct nf_conn;
+void fdo_mss_init(void);
+void fdo_mss_exit(void);
+u16 fdo_mss_parse(const u8 *opt, unsigned int len, u16 dflt);
+unsigned int fdo_mss_max_ip(const struct nf_conn *ct, int dir, bool v6);
 
 /* ------------------------------------------------------------------------- */
 /* fdo_debugfs.c - /sys/kernel/debug/ask (gated on CONFIG_DEBUG_FS)           */

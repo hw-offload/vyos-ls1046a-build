@@ -42,6 +42,29 @@ static struct net_device *dev_get_by_index(struct net *net, int ifindex)
 }
 static void dev_put(struct net_device *d) { assert(d->refs > 0); d->refs--; }
 
+/* W3-3 decap: the rule names the tunnel, the port below it installs. */
+enum { FDO_TNL_OK, FDO_TNL_REFUSED };
+struct fdo_tnl_params { struct net_device *lower; int verdict; };
+static bool tnl_enabled;
+static int tnl_ifindex, tnl_verdict;
+static struct net_device *tnl_lower;
+static bool fdo_tnl_enabled(void) { return tnl_enabled; }
+static bool fdo_tnl_dev_params(const struct net_device *dev, struct fdo_tnl_params *p)
+{
+	p->lower = tnl_lower;
+	p->verdict = tnl_verdict;
+	return dev->ifindex == tnl_ifindex;
+}
+static int fdo_tnl_check_decap(const struct fdo_tnl_params *p) { return p->verdict; }
+#define dev_net(dev) (&init_net)
+struct fdo_tnl_link { int unused; };
+static struct net_device *fdo_tnl_underlay_iif_rcu(const struct fdo_tnl_params *p, struct net *net,
+						   struct fdo_tnl_link *l, int *above)
+{
+	(void)net; (void)l; (void)above;
+	return p->lower;
+}
+
 struct flow_dissector_key_meta { int ingress_ifindex; };
 struct flow_match_meta {
 	struct flow_dissector_key_meta *key;
@@ -113,6 +136,28 @@ int main(void)
 	assert(!fdo_flow_replace_echo_unlocked(&eth3, &f));
 	assert(fdo_flow_replace_echo_unlocked(&eth4, &f));
 	assert(eth3_100.refs == 1);
+
+	/* 6in4/4in6 ingress: only the port below the tunnel proceeds. */
+	struct net_device tun1 = { .ifindex = 13, .name = "tun1", .refs = 1 };
+	devs[3] = &tun1;
+	tnl_ifindex = 13;
+	tnl_lower = &eth4;
+	rule.key.ingress_ifindex = 13;
+	assert(fdo_flow_replace_echo_unlocked(&eth4, &f));	/* tunnel_offload=0 */
+	tnl_enabled = true;
+	assert(!fdo_flow_replace_echo_unlocked(&eth4, &f));
+	assert(fdo_flow_replace_echo_unlocked(&eth3, &f));
+	/* No usable port below: every block may look, and count the refusal. */
+	tnl_lower = NULL;
+	assert(!fdo_flow_replace_echo_unlocked(&eth3, &f));
+	tnl_lower = &eth4;
+	tnl_verdict = FDO_TNL_REFUSED;
+	assert(!fdo_flow_replace_echo_unlocked(&eth3, &f));
+	/* Any other device stays an echo. */
+	rule.key.ingress_ifindex = 5;
+	assert(fdo_flow_replace_echo_unlocked(&eth4, &f));
+	assert(tun1.refs == 1);
+	tnl_enabled = false;
 
 	/* Missing dev or missing META (KUnit): never skipped. */
 	assert(!fdo_flow_replace_echo_unlocked(NULL, &f));

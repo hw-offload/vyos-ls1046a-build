@@ -17,6 +17,8 @@ typedef uint64_t u64;
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define DIV_ROUND_UP(n, d) (((n) + (d) - 1U) / (d))
 #define EXPORT_SYMBOL_GPL(x)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define pr_info(...) ((void)0)
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited(...) ((void)0)
@@ -36,15 +38,25 @@ static inline bool is_power_of_2(unsigned long n)
 
 #define FMAN_PCD_PUNT_TCP_CTL 0x1U
 #define FMAN_PCD_PUNT_TTL     0x2U
-#define FMAN_PCD_PUNT_ALL     (FMAN_PCD_PUNT_TCP_CTL | FMAN_PCD_PUNT_TTL)
+#define FMAN_PCD_PUNT_TRANSIT 0x4U
+#define FMAN_PCD_PUNT_TRANSIT_ESP 0x8U
+#define FMAN_PCD_PUNT_DECAP   0x10U
+#define FMAN_PCD_PUNT_ALL     0x1fU
+#define PUNTS                 (FMAN_PCD_PUNT_TCP_CTL | FMAN_PCD_PUNT_TTL)
 #define FMAN_PCD_PUNT_OFF     0x040U
 #define FMAN_PCD_PUNT_PORTS   16
 #define FMAN_PCD_PUNT_NHXS    3
 #define FMAN_PCD_G4_PRS_BASE  0x100U
 #define FMAN_PCD_G4_PRS_END   0x800U
 #define FMAN_PCD_G4_PRS_GRANULE 16U
-#define FMAN_PCD_PUNT_TCP_RSS_WORDS 10U
-#define FMAN_PCD_PUNT_TCP_RSS_SLOTS 3U
+
+static const void *memchr_inv(const void *p, int c, size_t n)
+{
+	for (const u8 *b = p; n--; b++)
+		if (*b != (u8)c)
+			return b;
+	return NULL;
+}
 
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
@@ -96,6 +108,7 @@ struct fman_pcd {
 	unsigned long fe_port_armed[1];
 	struct list_head fe_ehash_tables;
 	unsigned long fe_int_buf_off;
+	u8 fe_punt_plcr[0x28];
 #ifdef FMAN_F352
 	struct fman_pcd_fe_port fp;
 	struct mutex fe_lock;
@@ -371,7 +384,7 @@ static int fman_pcd_plcr_destroy_punt(struct fman_pcd *pcd, u8 port, u8 id)
 #endif
 
 /* F-266 + F-323 parser arena stubs for f332_pcd_body.h */
-static const u32 fman_pcd_punt_code[34] = { 0x0000b78a };
+#include "f364_punt_defs.h"
 static const struct {
 	u32 feature;
 	u8 hxs;
@@ -380,17 +393,6 @@ static const struct {
 	{ FMAN_PCD_PUNT_TCP_CTL, 10, 0x020 },
 	{ FMAN_PCD_PUNT_TTL, 5, 0x033 },
 	{ FMAN_PCD_PUNT_TTL, 6, 0x04b },
-};
-
-struct fman_pcd_punt_port {
-	struct fman_port *port;
-	u8 hw_port_id;
-	u8 attached;
-	u32 saved_ssa[FMAN_PCD_PUNT_NHXS];
-	bool tcp_rss_active;
-	u8 tcp_rss_sid;
-	u16 tcp_prs_off;
-	u32 tcp_prev_code[FMAN_PCD_PUNT_TCP_RSS_WORDS];
 };
 
 static struct mutex fman_pcd_punt_lock;
@@ -408,20 +410,32 @@ static int fail_prs_write_call, fail_prs_write_err, prs_write_calls;
 static int fail_sp_attach, fail_sp_disarm, fail_prs_alloc_nospc;
 
 static bool fman_pcd_g4_hxs_busy_locked(u8 hw_port_id, u8 hxs_slot) { return false; }
+static bool prs_slot_used[112];
 static int fman_pcd_g4_prs_alloc_locked(unsigned int nslots, u16 *off_out)
 {
-	assert(nslots == FMAN_PCD_PUNT_TCP_RSS_SLOTS);
+	unsigned int run = 0;
+
 	if (fail_prs_alloc_nospc)
 		return -ENOSPC;
-	prs_slots_allocated += (int)nslots;
-	*off_out = 0x100U;
-	return 0;
+	for (unsigned int i = 0; i < ARRAY_SIZE(prs_slot_used); i++) {
+		run = prs_slot_used[i] ? 0 : run + 1;
+		if (run < nslots)
+			continue;
+		for (unsigned int k = i + 1 - nslots; k <= i; k++)
+			prs_slot_used[k] = true;
+		prs_slots_allocated += (int)nslots;
+		*off_out = (u16)(0x100U + (i + 1 - nslots) * FMAN_PCD_G4_PRS_GRANULE);
+		return 0;
+	}
+	return -ENOSPC;
 }
 static void fman_pcd_g4_prs_free_locked(u16 off, unsigned int nslots)
 {
-	assert(off == 0x100U && nslots == FMAN_PCD_PUNT_TCP_RSS_SLOTS);
-	prs_slots_allocated -= (int)nslots;
-	assert(prs_slots_allocated >= 0);
+	for (unsigned int k = (off - 0x100U) / FMAN_PCD_G4_PRS_GRANULE; nslots--; k++) {
+		assert(prs_slot_used[k]);
+		prs_slot_used[k] = false;
+		prs_slots_allocated--;
+	}
 }
 static int fman_pcd_prs_write(struct fman *fm, unsigned int off,
 			      const u32 *code, u32 *prev, unsigned int n)
@@ -448,6 +462,10 @@ static void fman_pcd_punt_unload(struct fman *fm)
 static int fman_port_sp_attach(struct fman_port *port, u32 hxs, u32 label, u32 *saved)
 {
 	(void)port;
+	if (fail_sp_attach < 0) {	/* only the next ones */
+		fail_sp_attach++;
+		return -EIO;
+	}
 	if (fail_sp_attach)
 		return -EIO;
 	*saved = 0x80000000U;
@@ -481,11 +499,13 @@ static void reset_all(void)
 	memset(attached_hxs, 0, sizeof(attached_hxs));
 	memset(attached_label, 0, sizeof(attached_label));
 	memset(fman_pcd_punt_ports, 0, sizeof(fman_pcd_punt_ports));
+	memset(fman_pcd_tnl_nia, 0, sizeof(fman_pcd_tnl_nia));
 	fman_pcd_punt_lock.held = false;
 	fman_pcd_punt_fm = NULL;
 	fman_pcd_punt_users = 0;
 	fman_pcd_punt_loaded = false;
 	prs_slots_allocated = 0;
+	memset(prs_slot_used, 0, sizeof(prs_slot_used));
 	prs_write_calls = fail_prs_write_call = fail_prs_write_err = 0;
 	fail_sp_attach = fail_sp_disarm = fail_prs_alloc_nospc = 0;
 
@@ -600,6 +620,329 @@ static void check_punt_lifecycle(void)
 }
 #endif
 
+#ifdef FMAN_F352
+static u16 prs_hw(unsigned int label)
+{
+	return (u16)(prs_ram[label / 2U] >> ((label & 1U) ? 0 : 16));
+}
+
+/* F-364: with a punt profile, all three programs hand punted frames to it. */
+static void check_metered_punt(void)
+{
+	const struct fman_pcd_plcr_hw_profile requested = {0};
+	static const u16 shared[FMAN_PCD_PUNT_NHXS] = { 0x020, 0x033, 0x04b };
+	static const u8 hxs[FMAN_PCD_PUNT_NHXS] = { 10, 5, 6 };
+	const u32 nia = FE_MISS_PLCR_NIA | 240U;
+	u32 code[FMAN_PCD_PUNT_IP_WORDS];
+	bool started;
+	u8 saved;
+
+	reset_all();
+	assert((fman_pcd_kg_port_arm_fe)(&pcd, PORT, NODE, &saved, 1, &started, &requested) == 0);
+	assert(pcd.fe_punt_plcr[PORT] == 240U);
+	set_bit(PORT, pcd.fe_port_armed);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
+	assert(prs_slots_allocated == 9);
+
+	for (unsigned int i = 0; i < FMAN_PCD_PUNT_NHXS; i++) {
+		const unsigned int base = 0x080U + i * 0x18U;
+		/* halfword of the $nia store; TCP tests first, so it comes earlier */
+		const unsigned int st = base + (i ? 13U : 9U);
+
+		assert(attached_hxs[hxs[i]] && attached_label[hxs[i]] == base);
+		assert(prs_hw(st) == 0x095fU && prs_hw(st + 3) == 0x094fU);
+		assert((((u32)prs_hw(st + 2) << 16) | prs_hw(st + 1)) == nia);
+		assert((((u32)prs_hw(st + 5) << 16) | prs_hw(st + 4)) == nia);
+		if (!i)
+			continue;
+		/* Same tests as the shared routine, jumps moved by the same amount. */
+		for (unsigned int h = 0; h < 13U; h++) {
+			u16 want = prs_hw(shared[i] + h);
+
+			if (h == 2 || h == 6 || h == 10)
+				assert((want & 0x3ffU) == shared[i] + 13U);
+			if (h == 2 || h == 6 || h == 10 || h == 12)
+				want = (u16)((want & ~0x3ffU) |
+					     (base + (h == 12 ? 21U : 13U)));
+			assert(prs_hw(base + h) == want);
+		}
+		/* punt: confirm, end of parse. skip: as the shared return path. */
+		assert(prs_hw(base + 19) == 0x0001U && prs_hw(base + 20) == 0x1bffU);
+		assert(prs_hw(base + 21) == prs_hw(shared[i] + 20) &&
+		       prs_hw(base + 22) == prs_hw(shared[i] + 21));
+		assert((prs_hw(shared[i] + 12) & 0x3ffU) == shared[i] + 20U);
+	}
+
+	/* The profile may go only after every copy, not just the TCP one. */
+	assert(fman_pcd_fe_begin_disarm_punt_fence(&pcd, PORT) == -EBUSY);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_TTL) == 0);
+	assert(prs_slots_allocated == 6);
+	assert(fman_pcd_fe_begin_disarm_punt_fence(&pcd, PORT) == -EBUSY);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, 0) == 0);
+	assert(prs_slots_allocated == 0);
+	for (unsigned int i = 0; i < 9U * 4U; i++)
+		assert(prs_ram[0x100 / 4 + i] == 0);
+	assert(fman_pcd_fe_begin_disarm_punt_fence(&pcd, PORT) == 0);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
+	assert(attached_label[10] == 0x020U && attached_label[5] == 0x033U &&
+	       attached_label[6] == 0x04bU && !prs_slots_allocated);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, 0) == 0);
+	assert(fman_pcd_kg_port_disarm_fe(&pcd, PORT, 0) == 0);
+	assert(!pcd.fe_punt_plcr[PORT]);
+
+	/* A full arena keeps the punts, on the shared code. */
+	reset_all();
+	assert((fman_pcd_kg_port_arm_fe)(&pcd, PORT, NODE, &saved, 1, &started, &requested) == 0);
+	set_bit(PORT, pcd.fe_port_armed);
+	fail_prs_alloc_nospc = 1;
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
+	assert(attached_label[10] == 0x020U && attached_label[5] == 0x033U &&
+	       attached_label[6] == 0x04bU);
+
+	/* A failed attach puts the words back and frees the slots. */
+	reset_all();
+	assert((fman_pcd_kg_port_arm_fe)(&pcd, PORT, NODE, &saved, 1, &started, &requested) == 0);
+	set_bit(PORT, pcd.fe_port_armed);
+	fail_sp_attach = 1;
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_TTL) == -EIO);
+	assert(!prs_slots_allocated && !prs_ram[0x100 / 4]);
+
+	assert(fman_pcd_punt_build_ip(0x7D4U, 0x033U, nia, 0, 0, code) == -EINVAL);
+	assert(fman_pcd_punt_build_ip(0x102U, 0x033U, nia, 0, 0, code) == -EINVAL);
+	assert(fman_pcd_punt_build_ip(0x100U, 0x020U, nia, 0, 0, code) == -EINVAL);
+	assert(fman_pcd_punt_build_ip(0x7D0U, 0x04bU, nia, 0, 0, code) == 0);
+	/* F-366: never a strip program without a class to select */
+	assert(fman_pcd_punt_build_ip(0x100U, 0x033U, nia, FMAN_PCD_PUNT_DECAP, 0,
+				      code) == -EINVAL);
+}
+#endif
+
+/*
+ * F-365: run a parser program on an IP header. Only the instructions of these
+ * programs are known; anything else, or a jump out of the program, fails.
+ */
+struct sp_run { bool end, confirmed; u32 nia, hpnia; };
+/* Parse array byte 0x14: L3R bits 0-7. RM table 5-349: first IPv4 0x80, IPv6
+ * 0x40, GRE 0x20, last IPv4 0x08, IPv6 0x04, error 0x02, options 0x01. */
+static u8 sp_l3r;
+
+static struct sp_run sp_exec(unsigned int start, const u8 *ip)
+{
+	struct sp_run r = {0};
+	u32 wr = 0;
+
+	for (unsigned int pc = start, steps = 0; steps < 64; steps++) {
+		u16 op = (u16)(prs_ram[pc / 2U] >> ((pc & 1U) ? 0 : 16));
+		u16 a = (u16)(prs_ram[(pc + 1) / 2U] >> (((pc + 1) & 1U) ? 0 : 16));
+		u16 b = (u16)(prs_ram[(pc + 2) / 2U] >> (((pc + 2) & 1U) ? 0 : 16));
+
+		if (op == 0x0000U) {
+			pc++;
+		} else if (op == 0x0001U) {
+			r.confirmed = true;
+			pc++;
+		} else if (op == 0x1bffU) {
+			r.end = true;
+			return r;
+		} else if (op == 0x1bfeU) {
+			return r;
+		} else if (op == 0x095fU || op == 0x094fU) {
+			*(op == 0x095fU ? &r.nia : &r.hpnia) = ((u32)b << 16) | a;
+			pc += 3;
+		} else if ((op & 0xf800U) == 0x3000U) {
+			/* LOAD_BYTES_RA_TO_WR: 0011 S JJJJJJJ KKK W */
+			assert(op == (0x3000U | 0x14U << 4));
+			wr = sp_l3r;
+			pc++;
+		} else if ((op & 0xfc00U) == 0x1800U) {
+			pc = op & 0x3ffU;
+		} else if ((op & 0xfc00U) == 0x4000U || (op & 0xfc00U) == 0x5000U) {
+			pc = ((wr == a) == ((op & 0xfc00U) == 0x4000U)) ? (op & 0x3ffU) : pc + 2;
+		} else {
+			unsigned int last = (op >> 7) & 0xffU, w = ((op & 0x7fU) >> 1) + 1U;
+
+			assert((op & 0x8000U) && !(op & 1U));
+			wr = 0;
+			for (unsigned int bit = last + 1U - w; bit <= last; bit++)
+				wr = (wr << 1) | ((ip[bit / 8U] >> (7U - bit % 8U)) & 1U);
+			pc++;
+		}
+		assert(pc >= 0x20U && pc < 0x3feU);
+	}
+	assert(!"parser program does not end");
+	return r;
+}
+
+/* F-366: [0] 4o6, [1] 6o4 */
+#define TNL_NIA(v6) ((v6) ? 0x0048031dU : 0x0048031cU)
+/* 60: ip6_tnl puts its encapsulation limit in destination options */
+#define TNL_PROTO(v6, p) ((v6) ? (p) == 4 || (p) == 60 : (p) == 41)
+
+/* @l3r: what the hard parser has recorded for this header and any before it. */
+static void check_ip_header(bool v6, u32 transit, u32 nia, u8 l3r)
+{
+	unsigned int pc = attached_label[v6 ? 6 : 5];
+	const bool first = (l3r & 0xfeU) == (v6 ? 0x40U : 0x80U);
+
+	for (unsigned int proto = 0; proto < 256; proto++) {
+		for (unsigned int ttl = 0; ttl < 4; ttl++) {
+			for (unsigned int v = 0; v < 32; v++) {
+				static const u16 frags[] = { 0x4000, 0x2000, 0x0001, 0x1000 };
+				unsigned int hl = 5 + ((v >> 2) & 1U), ecn = v & 3U;
+				u16 frag = frags[v >> 3];	/* DF, MF, offsets */
+				bool tnl41 = transit & FMAN_PCD_PUNT_DECAP;
+				bool decap = tnl41 && first;	/* only the outermost header */
+				bool punt = ttl < 2 || (v6 ? proto == 0 : hl != 5) ||
+					    /* F-366: an outer CE mark on a tunnel to strip */
+					    (decap && TNL_PROTO(v6, proto) &&
+					     (ecn == 3 || (!v6 && frag != 0x4000)));
+				bool stop = (proto == 50 && (transit & FMAN_PCD_PUNT_TRANSIT_ESP)) ||
+					    (!v6 && (proto == 4 || (proto == 41 && !tnl41) ||
+						     proto == 47) &&
+					     (transit & FMAN_PCD_PUNT_TRANSIT));
+				u8 ip[40] = {0};
+				struct sp_run r;
+
+				ip[0] = (u8)(v6 ? 0x60 : 0x40 | hl);
+				/* DSCP all ones: only the ECN bits may matter */
+				ip[1] = (u8)(v6 ? 0xc0 | ecn << 4 : 0xfc | ecn);
+				if (!v6) {
+					ip[6] = (u8)(frag >> 8);
+					ip[7] = (u8)frag;
+				}
+				ip[v6 ? 7 : 8] = (u8)ttl;
+				ip[v6 ? 6 : 9] = (u8)proto;
+				sp_l3r = l3r;
+				r = sp_exec(pc, ip);
+				assert(r.end == (punt || stop));
+				assert(r.hpnia == (punt ? nia : 0));
+				/* F-366: a tunnel to strip, and no other frame, goes to
+				 * its class, and the parser walks on into it */
+				assert(r.nia == (punt ? nia :
+						 decap && TNL_PROTO(v6, proto) ?
+						 TNL_NIA(v6) : 0));
+				assert(r.confirmed || pc < 0x80U);
+			}
+		}
+	}
+}
+
+static void check_ip_program(bool v6, u32 transit, u32 nia)
+{
+	/* first header, with options; second behind IPv4, IPv6, GRE; error */
+	static const u8 v4[] = { 0x80, 0x81, 0x88, 0x48, 0xa8, 0x49, 0x82 };
+	static const u8 v6h[] = { 0x40, 0x41, 0x84, 0x44, 0x64, 0x45, 0x42 };
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(v4); i++)
+		check_ip_header(v6, transit, nia, v6 ? v6h[i] : v4[i]);
+}
+
+static void check_transit(void)
+{
+#define T FMAN_PCD_PUNT_TRANSIT
+#define E FMAN_PCD_PUNT_TRANSIT_ESP
+#define D FMAN_PCD_PUNT_DECAP
+	static const u32 sets[] = { 0, T, E, T | E, D, D | T, D | E, D | T | E };
+#undef T
+#undef E
+#undef D
+	static const int slots[] = { 3, 3 + 5, 3 + 4 + 4, 3 + 5 + 4,
+				     3 + 6 + 6, 3 + 7 + 6, 3 + 7 + 7, 3 + 8 + 7 };
+#ifdef FMAN_F352
+	const u32 last_nia = 0x004C80F0U;	/* the last pass is metered */
+#else
+	const u32 last_nia = 0x00500002U;
+#endif
+	bool started;
+	u8 saved;
+
+	for (int metered = 0; metered < 2; metered++) {
+#ifdef FMAN_F352
+		const struct fman_pcd_plcr_hw_profile requested = {0};
+#else
+		if (metered)
+			break;
+#endif
+		reset_all();
+#ifdef FMAN_F352
+		if (metered)
+			assert((fman_pcd_kg_port_arm_fe)(&pcd, PORT, NODE, &saved, 1, &started, &requested) == 0);
+		else
+#endif
+			assert(fman_pcd_kg_port_arm_fe(&pcd, PORT, NODE, &saved, 0x801C0006, &started) == 0);
+		set_bit(PORT, pcd.fe_port_armed);
+		/* F-366: without its classes the strip bit is reported missing and
+		 * protocol 41 stays a transit protocol. */
+		assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_ALL) == 0);
+		assert(fman_pcd_ctl_punt_get(&fm, PORT) ==
+		       (FMAN_PCD_PUNT_ALL & ~FMAN_PCD_PUNT_DECAP));
+		check_ip_program(false, FMAN_PCD_PUNT_TRANSIT | FMAN_PCD_PUNT_TRANSIT_ESP,
+				 metered ? 0x004C80F0U : 0x00500002U);
+		assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
+		fman_pcd_tnl_nia[PORT][0] = TNL_NIA(true);
+		fman_pcd_tnl_nia[PORT][1] = TNL_NIA(false);
+		/* Every change between two sets, in both directions. */
+		for (unsigned int from = 0; from < ARRAY_SIZE(sets); from++) {
+			for (unsigned int to = 0; to < ARRAY_SIZE(sets); to++) {
+				assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS | sets[from]) == 0);
+				assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS | sets[to]) == 0);
+				assert(fman_pcd_ctl_punt_get(&fm, PORT) == (PUNTS | sets[to]));
+				assert(attached_hxs[10] && attached_hxs[5] && attached_hxs[6]);
+				if (!metered)
+					assert(prs_slots_allocated == slots[to]);
+				check_ip_program(false, sets[to], metered ? 0x004C80F0U : 0x00500002U);
+				check_ip_program(true, sets[to], metered ? 0x004C80F0U : 0x00500002U);
+			}
+		}
+		/* F-366: a class goes only after the programs that select it */
+		assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS | FMAN_PCD_PUNT_DECAP) == 0);
+		assert(fman_pcd_tnl_release(PORT, 1) == -EBUSY && fman_pcd_tnl_nia[PORT][0]);
+		assert(fman_pcd_tnl_release(PORT, 2) == -EBUSY && fman_pcd_tnl_nia[PORT][1]);
+		assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
+		assert(fman_pcd_tnl_release(PORT, 1) == 0 && !fman_pcd_tnl_nia[PORT][0]);
+		assert(fman_pcd_tnl_nia[PORT][1]);
+		assert(fman_pcd_tnl_release(PORT, 2) == 0 && !fman_pcd_tnl_nia[PORT][1]);
+		assert(fman_pcd_ctl_punt_set(&fm, PORT, 0) == 0);
+		assert(!prs_slots_allocated && !fman_pcd_ctl_punt_get(&fm, PORT));
+		for (unsigned int i = 0x100 / 4; i < 0x800 / 4; i++)
+			assert(!prs_ram[i]);
+	}
+
+	/* No transit without the TTL punt: the FE would drop TTL 1 silently. */
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_TRANSIT) == -EINVAL);
+
+	/* Full arena: the punts stay and the transit bits are reported missing. */
+	fail_prs_alloc_nospc = 1;
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_ALL) == 0);
+	assert(fman_pcd_ctl_punt_get(&fm, PORT) == PUNTS);
+	check_ip_program(false, 0, 0x00500002U);
+	check_ip_program(true, 0, 0x00500002U);
+
+	/* F-366: the same mask tries again, and then has everything. */
+	fail_prs_alloc_nospc = 0;
+	fman_pcd_tnl_nia[PORT][0] = TNL_NIA(true);
+	fman_pcd_tnl_nia[PORT][1] = TNL_NIA(false);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_ALL) == 0);
+	assert(fman_pcd_ctl_punt_get(&fm, PORT) == FMAN_PCD_PUNT_ALL);
+	check_ip_program(true, FMAN_PCD_PUNT_ALL, last_nia);
+
+	/* A new program that cannot be attached leaves the plain punt. */
+	fail_sp_attach = -1;
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) != 0);
+	assert(attached_hxs[5] && attached_hxs[6]);
+	assert(fman_pcd_ctl_punt_get(&fm, PORT) == PUNTS);
+	assert(!fail_sp_attach);
+	check_ip_program(false, 0, 0x00500002U);
+	check_ip_program(true, 0, last_nia);
+
+	/* Nothing selects a strip class once the port disarms. */
+	clear_bit(PORT, pcd.fe_port_armed);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS | FMAN_PCD_PUNT_DECAP) == 0);
+	assert(fman_pcd_ctl_punt_get(&fm, PORT) == PUNTS);
+	assert(fman_pcd_tnl_release(PORT, 1) == 0 && fman_pcd_tnl_release(PORT, 2) == 0);
+	set_bit(PORT, pcd.fe_port_armed);
+}
+
 int main(void)
 {
 	bool started;
@@ -607,7 +950,9 @@ int main(void)
 
 #ifdef FMAN_F352
 	check_punt_lifecycle();
+	check_metered_punt();
 #endif
+	check_transit();
 	/* 1. Happy path: arm + verify node + verify ordering + TCP RSS punt + disarm */
 	reset_all();
 	assert(fman_pcd_kg_port_arm_fe(&pcd, PORT, NODE, &saved, 0x801C0006, &started) == 0);
@@ -628,7 +973,7 @@ int main(void)
 
 	/* 2. F-266 TCP punt uses per-port 4-core RSS RETURN_HXS at 0x100 (label 0x80) */
 	set_bit(PORT, pcd.fe_port_armed);
-	assert(fman_pcd_ctl_punt_set(&fm, PORT, FMAN_PCD_PUNT_ALL) == 0);
+	assert(fman_pcd_ctl_punt_set(&fm, PORT, PUNTS) == 0);
 	/* Disarm punt fence refuses FE disarm while TCP RSS punt is active */
 	assert(fman_pcd_fe_begin_disarm_punt_fence(&pcd, PORT) == -EBUSY);
 	assert(test_bit(PORT, pcd.fe_port_armed));
@@ -756,10 +1101,10 @@ int main(void)
 	{
 		u32 tmp_code[FMAN_PCD_PUNT_TCP_RSS_WORDS];
 
-		assert(fman_pcd_punt_build_tcp_rss(0x102U, 31, tmp_code) == -EINVAL);
-		assert(fman_pcd_punt_build_tcp_rss(0x7DAU, 31, tmp_code) == -EINVAL);
-		assert(fman_pcd_punt_build_tcp_rss(0x7DCU, 31, tmp_code) == -EINVAL);
-		assert(fman_pcd_punt_build_tcp_rss(0x7D8U, 31, tmp_code) == 0);
+		assert(fman_pcd_punt_build_tcp_rss(0x102U, 0x0048011fU, tmp_code) == -EINVAL);
+		assert(fman_pcd_punt_build_tcp_rss(0x7DAU, 0x0048011fU, tmp_code) == -EINVAL);
+		assert(fman_pcd_punt_build_tcp_rss(0x7DCU, 0x0048011fU, tmp_code) == -EINVAL);
+		assert(fman_pcd_punt_build_tcp_rss(0x7D8U, 0x0048011fU, tmp_code) == 0);
 	}
 
 	puts("fman_miss_rss: ALL PASS");

@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * F-355 (W3-5): routed multicast replication records for the FMan FE-VM
+ * F-355 (W3-5): multicast replication records for the FMan FE-VM
  * external hash (specs/w3-5-multicast-replicate-spec.md).
  *
- * A group is one root record in the ingress port's routed ehash table and
+ * A group is one root record in the ingress port's routed or L2_DA ehash table and
  * a chain of up to FMAN_PCD_MC_MAX_MEMBERS keyless member records taken
  * from the same table's DDR record pool. Nothing lives in MURAM.
  *
  * Root:   header | 50-byte routed key | 04 11 12 21|29 02 | params | ctx ptr
+ *         header | 16-byte L2_DA key | 04 11 12 02 | params | ctx ptr
  * Member: header (next = following member, 0 ends) | 41 01 | params | ctx ptr
  *
  * The REPLICATE_PKT (0x02) parameter is the 48-bit first-member address in
@@ -73,9 +74,11 @@ static inline void put_unaligned_be64(u64 v, void *p)
 #define FMAN_PCD_MC_OPC_UPDATE_TTL		0x21
 #define FMAN_PCD_MC_OPC_UPDATE_HOPLIMIT		0x29
 #define FMAN_PCD_MC_OPC_INSERT_L2_HDR		0x41
+#define FMAN_PCD_MC_OPC_INSERT_VLAN_HDR		0x42
 
 #define FMAN_PCD_MC_KEY_OFF		8
 #define FMAN_PCD_MC_ROOT_KEY_SIZE	50	/* FMAN_PCD_FE_ROUTED_KEY_SIZE */
+#define FMAN_PCD_MC_KEY_VID_OFF		46	/* F-259: outer VID, 0 untagged */
 /* 8 + ALIGN(50, 4); the opcode area is MAX_OPCODES (16) bytes. */
 #define FMAN_PCD_MC_ROOT_OPC_OFF	60
 #define FMAN_PCD_MC_ROOT_PARAM_OFF	76
@@ -84,9 +87,24 @@ static inline void put_unaligned_be64(u64 v, void *p)
 #define FMAN_PCD_MC_ROOT_CTX_PTR_OFF	104
 #define FMAN_PCD_MC_MEMBER_OPC_OFF	8
 #define FMAN_PCD_MC_MEMBER_PARAM_OFF	24
-/* 41: L2 header (20) @24, 01: enqueue (16) @44. */
+/*
+ * 41: L2 header (20) @24, 01: enqueue (16) @44. A tagged member puts
+ * 42: VLAN header (8) first and moves everything after it by 8.
+ */
 #define FMAN_PCD_MC_MEMBER_ENQ_OFF	44
 #define FMAN_PCD_MC_MEMBER_CTX_PTR_OFF	60
+#define FMAN_PCD_MC_MEMBER_VLAN_LEN	8
+/*
+ * A bridged root: DA | SA | TCI | EtherType, and no 21|29, because a bridge
+ * keeps the TTL. 04: stats ptr (4) @40, 12: strip-VLAN (12) @44.
+ */
+#define FMAN_PCD_MC_BR_KEY_SIZE		16	/* FMAN_PCD_FE_L2_DA_KEY_SIZE */
+#define FMAN_PCD_MC_BR_KEY_TCI_OFF	12
+#define FMAN_PCD_MC_BR_KEY_ET_OFF	14
+#define FMAN_PCD_MC_BR_OPC_OFF		24
+#define FMAN_PCD_MC_BR_PARAM_OFF	40
+#define FMAN_PCD_MC_BR_REPL_OFF		56
+#define FMAN_PCD_MC_BR_CTX_PTR_OFF	64
 /* Both record kinds fit before the 256-byte statistics area. */
 #define FMAN_PCD_MC_REC_USED		112
 
@@ -95,8 +113,9 @@ static inline void put_unaligned_be64(u64 v, void *p)
 struct fman_pcd_mc_member {
 	u32 tx_fqid;		/* egress port no-confirm TX FQ */
 	u16 eth_type;		/* 0x0800 or 0x86dd, the same on every member */
+	u16 vlan_tci;		/* 802.1Q TCI with a VID of 1-4094, 0 untagged */
 	u8 dst[6];		/* group MAC */
-	u8 src[6];		/* egress interface MAC */
+	u8 src[6];		/* egress interface MAC; bridged: the sender's */
 };
 
 /* Record flags: bits [10:6] opcode offset / 4, bits [5:0] param offset / 4. */
@@ -120,9 +139,14 @@ static inline void fman_pcd_mc_set_next(u8 *r, u64 next)
 
 /*
  * Refuse what one chain cannot carry: no members, more than the vendor
- * ceiling, a bad FQID, mixed or unknown EtherTypes, or two members on the
- * same egress FQ (the same port with the same framing: duplicate frames).
+ * ceiling, a bad FQID or VLAN tag, mixed or unknown EtherTypes, or two
+ * members on the same egress FQ and VID (duplicate frames).
  */
+static inline bool fman_pcd_mc_tci_ok(u16 tci)
+{
+	return !tci || ((tci & 0x0fff) && (tci & 0x0fff) != 0x0fff);
+}
+
 static inline int fman_pcd_mc_members_check(const struct fman_pcd_mc_member *m,
 					    unsigned int n)
 {
@@ -134,53 +158,69 @@ static inline int fman_pcd_mc_members_check(const struct fman_pcd_mc_member *m,
 		return -EINVAL;
 	for (i = 0; i < n; i++) {
 		if (!m[i].tx_fqid || m[i].tx_fqid > 0x00ffffff ||
-		    m[i].eth_type != m[0].eth_type)
+		    m[i].eth_type != m[0].eth_type ||
+		    !fman_pcd_mc_tci_ok(m[i].vlan_tci))
 			return -EINVAL;
 		for (j = 0; j < i; j++)
-			if (m[j].tx_fqid == m[i].tx_fqid)
+			if (m[j].tx_fqid == m[i].tx_fqid &&
+			    !((m[j].vlan_tci ^ m[i].vlan_tci) & 0x0fff))
 				return -EEXIST;
 	}
 	return 0;
 }
 
 /*
- * One member: rebuild the Ethernet header and enqueue to the egress FQ.
+ * One member: insert the VLAN tag if it has one, rebuild the Ethernet header
+ * and enqueue to the egress FQ. The tag parameters are those of a unicast
+ * push: @stats_off is the owned FE statistics scratch block, never 0.
  * @r is a zeroed record block, @next the following member (0 ends the
  * chain), @ctx_dma the member's FE context (written after the params as in
  * a unicast record).
  */
 static inline int fman_pcd_mc_encode_member(u8 *r,
 					    const struct fman_pcd_mc_member *m,
-					    u64 next, u64 ctx_dma)
+					    u32 stats_off, u64 next,
+					    u64 ctx_dma)
 {
+	unsigned int shift = m && m->vlan_tci ? FMAN_PCD_MC_MEMBER_VLAN_LEN : 0;
+	u8 *o = r + FMAN_PCD_MC_MEMBER_OPC_OFF;
 	u8 *p = r + FMAN_PCD_MC_MEMBER_PARAM_OFF;
-	u8 *e = r + FMAN_PCD_MC_MEMBER_ENQ_OFF;
+	u8 *e = r + FMAN_PCD_MC_MEMBER_ENQ_OFF + shift;
 
 	if (!r || !m || (next && !fman_pcd_mc_addr_ok(next)) ||
 	    !m->tx_fqid || m->tx_fqid > 0x00ffffff ||
-	    (m->eth_type != 0x0800 && m->eth_type != 0x86dd))
+	    (m->eth_type != 0x0800 && m->eth_type != 0x86dd) ||
+	    !fman_pcd_mc_tci_ok(m->vlan_tci) ||
+	    (m->vlan_tci && !(stats_off & 0x00ffffff)))
 		return -EINVAL;
 	put_unaligned_be16(fman_pcd_mc_flags(FMAN_PCD_MC_MEMBER_OPC_OFF,
 					     FMAN_PCD_MC_MEMBER_PARAM_OFF), r);
 	fman_pcd_mc_set_next(r, next);
-	r[FMAN_PCD_MC_MEMBER_OPC_OFF + 0] = FMAN_PCD_MC_OPC_INSERT_L2_HDR;
-	r[FMAN_PCD_MC_MEMBER_OPC_OFF + 1] = FMAN_PCD_MC_OPC_ENQUEUE_PKT;
+	if (m->vlan_tci) {
+		*o++ = FMAN_PCD_MC_OPC_INSERT_VLAN_HDR;
+		put_unaligned_be32(1u << 24 | (stats_off & 0x00ffffff), p);
+		put_unaligned_be16(m->vlan_tci, p + 4);
+		put_unaligned_be16(m->eth_type, p + 6);
+		p += FMAN_PCD_MC_MEMBER_VLAN_LEN;
+	}
+	o[0] = FMAN_PCD_MC_OPC_INSERT_L2_HDR;
+	o[1] = FMAN_PCD_MC_OPC_ENQUEUE_PKT;
 	/* Vendor create_ethernet_hm(): hdrlen 14, two pad bytes. */
 	put_unaligned_be32(0x4000000e, p);
 	memcpy(p + 4, m->dst, 6);
 	memcpy(p + 10, m->src, 6);
-	put_unaligned_be16(m->eth_type, p + 16);
+	put_unaligned_be16(m->vlan_tci ? 0x8100 : m->eth_type, p + 16);
 	/* en_ehash_enqueue_param: fragmentation disabled (0xffff), bpid 0. */
 	put_unaligned_be16(0xffff, e);
 	put_unaligned_be32(m->tx_fqid & 0x00ffffff, e + 4);
-	put_unaligned_be64(ctx_dma, r + FMAN_PCD_MC_MEMBER_CTX_PTR_OFF);
+	put_unaligned_be64(ctx_dma, r + FMAN_PCD_MC_MEMBER_CTX_PTR_OFF + shift);
 	return 0;
 }
 
 /*
  * The root: count, strip the Ethernet header (never as opcode 0: it
- * wedges the RX port on 210.10.1), validate/strip VLAN (vid 0: untagged
- * ingress), decrement TTL or hop limit once, replicate. @stats_off is the
+ * wedges the RX port on 210.10.1), validate/strip the VLAN the key names (0:
+ * untagged), decrement TTL or hop limit once, replicate. @stats_off is the
  * owned FE statistics scratch block, @first the first member.
  */
 static inline int fman_pcd_mc_encode_root(u8 *r, const u8 *key, u16 eth_type,
@@ -190,7 +230,8 @@ static inline int fman_pcd_mc_encode_root(u8 *r, const u8 *key, u16 eth_type,
 	u8 *p = r + FMAN_PCD_MC_ROOT_PARAM_OFF;
 	u8 l3;
 
-	if (!r || !key || !fman_pcd_mc_addr_ok(first) || !stats_off)
+	if (!r || !key || !fman_pcd_mc_addr_ok(first) || !stats_off ||
+	    key[FMAN_PCD_MC_KEY_VID_OFF] > 0x0f)
 		return -EINVAL;
 	if (eth_type == 0x0800)
 		l3 = FMAN_PCD_MC_OPC_UPDATE_TTL;
@@ -208,11 +249,46 @@ static inline int fman_pcd_mc_encode_root(u8 *r, const u8 *key, u16 eth_type,
 	o[3] = l3;
 	o[4] = FMAN_PCD_MC_OPC_REPLICATE_PKT;
 	put_unaligned_be32(stats_off & 0x00ffffff, p);
-	/* en_ehash_strip_all_vlan_hdrs: vid 0, stats word, op_flags VALIDATE. */
+	/* en_ehash_strip_all_vlan_hdrs: vid, stats word, op_flags VALIDATE. */
+	memcpy(p + 4, key + FMAN_PCD_MC_KEY_VID_OFF, 2);
 	put_unaligned_be32(stats_off & 0x00ffffff, p + 8);
 	/* p + 16: zero DSCP/traffic-class word for 0x21/0x29. */
 	put_unaligned_be64(first, r + FMAN_PCD_MC_ROOT_REPL_OFF);
 	put_unaligned_be64(ctx_dma, r + FMAN_PCD_MC_ROOT_CTX_PTR_OFF);
+	return 0;
+}
+
+/*
+ * A bridged root. The key names the sender, so the members rebuild its
+ * Ethernet header exactly. A frame with a priority is another key and is
+ * refused: the VLAN check below names the VID alone.
+ */
+static inline int fman_pcd_mc_encode_bridged_root(u8 *r, const u8 *key,
+						  u16 eth_type, u32 stats_off,
+						  u64 first, u64 ctx_dma)
+{
+	u8 *o = r + FMAN_PCD_MC_BR_OPC_OFF;
+	u8 *p = r + FMAN_PCD_MC_BR_PARAM_OFF;
+
+	if (!r || !key || !fman_pcd_mc_addr_ok(first) || !stats_off ||
+	    !(key[0] & 1) || (key[6] & 1) ||
+	    key[FMAN_PCD_MC_BR_KEY_TCI_OFF] > 0x0f ||
+	    (eth_type != 0x0800 && eth_type != 0x86dd) ||
+	    key[FMAN_PCD_MC_BR_KEY_ET_OFF] != eth_type >> 8 ||
+	    key[FMAN_PCD_MC_BR_KEY_ET_OFF + 1] != (eth_type & 0xff))
+		return -EINVAL;
+	put_unaligned_be16(fman_pcd_mc_flags(FMAN_PCD_MC_BR_OPC_OFF,
+					     FMAN_PCD_MC_BR_PARAM_OFF), r);
+	memcpy(r + FMAN_PCD_MC_KEY_OFF, key, FMAN_PCD_MC_BR_KEY_SIZE);
+	o[0] = FMAN_PCD_MC_OPC_UPDATE_ETH_RX_STATS;
+	o[1] = FMAN_PCD_MC_OPC_STRIP_ETH_HDR;
+	o[2] = FMAN_PCD_MC_OPC_STRIP_ALL_VLAN;
+	o[3] = FMAN_PCD_MC_OPC_REPLICATE_PKT;
+	put_unaligned_be32(stats_off & 0x00ffffff, p);
+	memcpy(p + 4, key + FMAN_PCD_MC_BR_KEY_TCI_OFF, 2);
+	put_unaligned_be32(stats_off & 0x00ffffff, p + 8);
+	put_unaligned_be64(first, r + FMAN_PCD_MC_BR_REPL_OFF);
+	put_unaligned_be64(ctx_dma, r + FMAN_PCD_MC_BR_CTX_PTR_OFF);
 	return 0;
 }
 
@@ -221,15 +297,17 @@ struct fman;
 
 /*
  * Install a root owned by FMAN_PCD_FE_OWNER_MC/@owner_token in
- * @hw_port_id's routed table (FMAN_PCD_FE_ROUTED_KEY_SIZE key) with a
+ * @hw_port_id's routed table (@table_idx 0, FMAN_PCD_FE_ROUTED_KEY_SIZE key)
+ * or L2_DA table (@table_idx, FMAN_PCD_FE_L2_DA_KEY_SIZE key) with a
  * chain of @n members built from the same table's record pool under the
  * FE lock. No MURAM write.
  */
-int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, const u8 *key,
-			    u8 key_size, const struct fman_pcd_mc_member *m,
+int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, u8 table_idx,
+			    const u8 *key, u8 key_size,
+			    const struct fman_pcd_mc_member *m,
 			    unsigned int n, u64 owner_token);
 /*
- * Point a live root at a new chain with one 64-bit store, INV0 SYNC, then
+ * Point a live routed root at a new chain with one 64-bit store, INV0 SYNC, then
  * free the old chain; a SYNC timeout quarantines it and poisons the table
  * (freed by the next successful barrier). Delete a root with
  * fman_pcd_fe_flow_del_identified(..., FMAN_PCD_FE_OWNER_MC, token).

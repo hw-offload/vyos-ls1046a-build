@@ -123,8 +123,13 @@ static void nft_default_forward_path(struct nf_flow_route *route,
 	route->tuple[dir].xmit_type = dst->bundle ? FLOW_OFFLOAD_XMIT_XFRM :
 						    FLOW_OFFLOAD_XMIT_NEIGH;
 }
-static void nft_dev_forward_path(struct nf_flow_route *route, const struct nf_conn *ct,
-				 enum ip_conntrack_dir dir, struct nft_flowtable *ft) { }
+/* Bit per direction whose path does not resolve (fixes/4103). */
+static unsigned int no_path;
+static int nft_dev_forward_path(struct nf_flow_route *route, const struct nf_conn *ct,
+				enum ip_conntrack_dir dir, struct nft_flowtable *ft)
+{
+	return no_path & (1U << dir) ? -ENOENT : 0;
+}
 
 /* Routing and policy model. */
 static struct net_device dev_wan = { .ifindex = 4 };
@@ -253,6 +258,14 @@ int main(void)
 	assert(last_xfrm_fl.u.ip4.flowi4_proto == 6);
 	assert(last_xfrm_fl.u.ip4.fl4_sport == 40000 && last_xfrm_fl.u.ip4.fl4_dport == 443);
 	assert(last_xfrm_fl.u.ip4.flowi4_oif == dev_wan.ifindex);
+
+	/* Path unknown in one direction or both: no flow, no reference kept. */
+	for (no_path = 1; no_path < 4; no_path++) {
+		reset();
+		assert(route(NFPROTO_IPV4, &r) == -ENOENT);
+		assert(route_dst.refs == 0 && this_dst.refs == 1);
+	}
+	no_path = 0;
 
 	/* Policy covering the original direction, no SA yet: no offload. */
 	reset();

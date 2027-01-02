@@ -1,0 +1,88 @@
+From: VyOS maintainers <maintainers@vyos.io>
+Subject: [PATCH] firewall: offer forwarded tunnels to the automatic flowtable
+
+With fdo.transit_offload=1 the hardware forwards tunnels between two other
+hosts by outer address pair and protocol. Add those protocols to the rule
+of the automatic flowtable: ESP, and over IPv4 also IPIP, 6in4 and GRE.
+Without the module parameter the rule is unchanged.
+---
+diff --git a/data/templates/firewall/nftables-offload.j2 b/data/templates/firewall/nftables-offload.j2
+index dda95db5b..d34605fe5 100644
+--- a/data/templates/firewall/nftables-offload.j2
++++ b/data/templates/firewall/nftables-offload.j2
+@@ -31,7 +31,7 @@
+    firewall accepted; ALG control sessions stay in software, and so does
+    everything through a bridge or bond with a member that is not. In a VRF
+    the forward hook sees the VRF as iifname and the interface as sdifname. #}
+-{% macro fdo_auto(devices, min_packets=0, software_uppers=[], min_bytes=0) %}
++{% macro fdo_auto(devices, min_packets=0, software_uppers=[], min_bytes=0, transit=[]) %}
+     flowtable VYOS_FLOWTABLE_FDO_AUTO {
+         hook ingress priority 0; devices = { {{ devices | join(', ') }} };
+         flags offload;
+@@ -52,6 +52,6 @@
+ {% endfor %}
+         meta l4proto tcp ct original proto-dst { 21, 1723, 5060, 5061 } return
+         meta l4proto udp ct original proto-dst { 5060, 5061 } return
+-{{ flow_add('FDO_AUTO', min_packets, min_bytes, 'meta l4proto { tcp, udp } ') }}
++{{ flow_add('FDO_AUTO', min_packets, min_bytes, 'meta l4proto { ' ~ (['tcp', 'udp'] + transit) | join(', ') ~ ' } ') }}
+     }
+ {% endmacro %}
+diff --git a/data/templates/firewall/nftables.j2 b/data/templates/firewall/nftables.j2
+index 93f923c83..21be9d440 100755
+--- a/data/templates/firewall/nftables.j2
++++ b/data/templates/firewall/nftables.j2
+@@ -230,7 +230,7 @@ table ip vyos_filter {
+     }
+ {% endif %}
+ {% if fdo_auto_flowtable.ipv4 is vyos_defined %}
+-{{ offload_tmpl.fdo_auto(fdo_auto_flowtable.ipv4, fdo_offload_min_packets, fdo_software_uppers.ipv4, fdo_offload_min_bytes) }}
++{{ offload_tmpl.fdo_auto(fdo_auto_flowtable.ipv4, fdo_offload_min_packets, fdo_software_uppers.ipv4, fdo_offload_min_bytes, fdo_transit.ipv4) }}
+ {% endif %}
+ }
+ 
+@@ -429,7 +429,7 @@ table ip6 vyos_filter {
+     }
+ {% endif %}
+ {% if fdo_auto_flowtable.ipv6 is vyos_defined %}
+-{{ offload_tmpl.fdo_auto(fdo_auto_flowtable.ipv6, fdo_offload_min_packets, fdo_software_uppers.ipv6, fdo_offload_min_bytes) }}
++{{ offload_tmpl.fdo_auto(fdo_auto_flowtable.ipv6, fdo_offload_min_packets, fdo_software_uppers.ipv6, fdo_offload_min_bytes, fdo_transit.ipv6) }}
+ {% endif %}
+ }
+ 
+diff --git a/src/conf_mode/firewall.py b/src/conf_mode/firewall.py
+index 20bf16e11..57a6745b4 100644
+--- a/src/conf_mode/firewall.py
++++ b/src/conf_mode/firewall.py
+@@ -41,6 +41,7 @@
+ from vyos.utils.dict import dict_search
+ from vyos.utils.dict import dict_search_args
+ from vyos.utils.dict import dict_search_recursive
++from vyos.utils.file import read_file
+ from vyos.utils.file import write_file
+ from vyos.utils.process import call
+ from vyos.utils.process import cmdl
+@@ -60,6 +61,7 @@
+ sysctl_file = r'/run/sysctl/10-vyos-firewall.conf'
+ fdo_offload_delay = '/sys/module/fdo/parameters/offload_delay_ms'
+ fdo_offload_flood_rate = '/sys/module/fdo/parameters/offload_flood_rate'
++fdo_transit_offload = '/sys/module/fdo/parameters/transit_offload'
+ 
+ valid_groups = [
+     'address_group',
+@@ -224,6 +226,16 @@ def get_config(config=None):
+     offload_min_bytes = int(dict_search('global_options.hardware_offload_min_bytes', firewall) or 0)
+     firewall['fdo_offload_min_packets'] = offload_min_pkts
+     firewall['fdo_offload_min_bytes'] = offload_min_bytes
++    # Forwarded tunnels (ESP; over IPv4 also IPIP, 6in4 and GRE) enter the
++    # automatic flowtable only when fdo.ko offloads them.
++    transit = (
++        os.path.exists(fdo_transit_offload)
++        and read_file(fdo_transit_offload).strip() == 'Y'
++    )
++    firewall['fdo_transit'] = {
++        'ipv4': ['4', '41', '47', '50'] if transit else [],
++        'ipv6': ['50'] if transit else [],
++    }
+     if offload_min_pkts > 0 or offload_min_bytes > 0:
+         for rules, _ in dict_search_recursive(firewall, 'rule'):
+             for rule_conf in rules.values():

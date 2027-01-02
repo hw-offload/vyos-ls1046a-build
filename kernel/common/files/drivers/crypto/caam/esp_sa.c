@@ -80,6 +80,7 @@ struct esp_job {
 	unsigned int dma_len, out_len;
 	u8 iv_len;
 	u8 hdr_len;			/* outer L3 (+ optional NAT-T UDP) bytes */
+	u8 nh_pos;			/* transport: the next-header byte ahead of ESP */
 	bool has_mac;			/* decap with vlan_tag: in/out start at nh - 14 / nh - 18 */
 	bool outer_v6;			/* outer header is IPv6 */
 	u8 mac[ETH_HLEN + VLAN_HLEN];	/* original L2 bytes [nh-18..nh-1] restored on CPU decap */
@@ -857,14 +858,49 @@ err:
 }
 
 /*
- * Transport mode (specs/w1-8-esp-transport-spec.md). The PDB holds the offsets
- * of an IPv4 header without options and an IPv6 header without extension
- * headers. Others would need a DPOVRD whose NH-offset unit is not yet proven on
- * silicon (K2): they are refused, and XFRM counts and drops them.
+ * Transport mode (specs/w1-8-esp-transport-spec.md). The PDB describes an IPv4
+ * header without options and an IPv6 header without extension headers; any
+ * other frame carries its own header length and next-header position in DPOVRD
+ * (RM tables 9-13/9-14). The SEC takes one IPv4 option word and 96 bytes of
+ * extension headers (RM 9.1); XFRM counts and drops what goes beyond.
  */
-static unsigned int esp_trs_ihl(const struct caam_esp_sa *sa)
+#define ESP_TRS_IHL4_MAX	(sizeof(struct iphdr) + 4)
+#define ESP_TRS_IHL6_MAX	(sizeof(struct ipv6hdr) + 96)
+
+/*
+ * @ihl header bytes stay ahead of ESP and the byte at @nh_pos names it. The
+ * NH OFFSET is 1 for the fixed header's byte, else in units of 8 bytes into
+ * the IPv6 header (RM 9.1.4.3). @next_hdr: ESP outbound, reserved inbound.
+ */
+static int esp_trs_cmd(const struct caam_esp_sa *sa, const struct sk_buff *skb,
+		       int ihl, int nh_pos, u8 next_hdr, u32 *cmd)
 {
-	return sa->outer_v6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+	const struct iphdr *ip = ip_hdr(skb);
+	unsigned int nh_off = 1;
+
+	*cmd = 0;
+	if (ip->version != (sa->outer_v6 ? 6 : 4))
+		return -EINVAL;
+	if (sa->outer_v6) {
+		if (ihl == sizeof(struct ipv6hdr))
+			return nh_pos == offsetof(struct ipv6hdr, nexthdr) ? 0 : -EINVAL;
+		if (ihl < (int)sizeof(struct ipv6hdr) || ihl % 8 || nh_pos % 8 ||
+		    nh_pos < (int)sizeof(struct ipv6hdr) || nh_pos >= ihl)
+			return -EINVAL;
+		if (ihl > ESP_TRS_IHL6_MAX)
+			return -EOPNOTSUPP;
+		nh_off = nh_pos / 8;
+	} else {
+		if (ip->ihl < 5 || ihl != ip->ihl * 4 ||
+		    nh_pos != offsetof(struct iphdr, protocol))
+			return -EINVAL;
+		if (ihl == sizeof(struct iphdr))
+			return 0;
+		if (ihl > ESP_TRS_IHL4_MAX)
+			return -EOPNOTSUPP;
+	}
+	*cmd = ESP_DPOVRD | ihl << 16 | nh_off << 8 | next_hdr;
+	return 0;
 }
 
 static void esp_trs_output_job_done(struct caam_drv_req *req, u32 status)
@@ -898,7 +934,7 @@ static void esp_trs_output_job_done(struct caam_drv_req *req, u32 status)
  * ciphertext lands on the payload, so it only writes where it has read.
  */
 static int esp_trs_submit(struct caam_esp_sa *sa, struct esp_job *job, u8 *nh,
-			  unsigned int ihl, u8 *data, unsigned int len)
+			  unsigned int ihl, u8 *data, unsigned int len, u32 cmd)
 {
 	struct device *dev = sa->qi.qidev;
 	int ret = -ENOMEM;
@@ -915,7 +951,7 @@ static int esp_trs_submit(struct caam_esp_sa *sa, struct esp_job *job, u8 *nh,
 	dma_to_qm_sg_one(&job->req.fd_sgt[0], job->dma, job->out_len, 0);
 	dma_to_qm_sg_one_last_ext(&job->req.fd_sgt[1], job->sgt_dma, ihl + len, 0);
 	job->req.drv_ctx = &sa->qi;
-	ret = caam_qi_enqueue_cmd(dev, &job->req, 0);
+	ret = caam_qi_enqueue_cmd(dev, &job->req, cmd);
 	if (!ret)
 		return -EINPROGRESS;
 	dma_unmap_single(dev, job->sgt_dma, sizeof(job->sgt), DMA_TO_DEVICE);
@@ -928,21 +964,19 @@ err:
 
 static int esp_trs_output(struct caam_esp_sa *sa, struct sk_buff *skb)
 {
-	unsigned int ihl = esp_trs_ihl(sa);
 	unsigned int hlen = sizeof(struct ip_esp_hdr) + sa->iv_len;
 	unsigned int tail = esp_tail_len(sa, skb->len);
 	int off = -skb_network_offset(skb);
-	const struct iphdr *ip;
+	int ihl = off - (int)hlen;
 	struct esp_job *job;
+	u32 cmd;
+	int ret;
 
-	if (off != (int)(ihl + hlen))
-		return off > (int)(ihl + hlen) ? -EOPNOTSUPP : -EINVAL;
-	ip = ip_hdr(skb);
 	/* XFRM points the MAC header at the protocol byte, which the SEC reads. */
-	if (ip->version != (sa->outer_v6 ? 6 : 4) || (!sa->outer_v6 && ip->ihl != 5) ||
-	    skb_mac_header(skb) != skb_network_header(skb) +
-	    (sa->outer_v6 ? offsetof(struct ipv6hdr, nexthdr) : offsetof(struct iphdr, protocol)))
-		return -EINVAL;
+	ret = esp_trs_cmd(sa, skb, ihl, skb_mac_header(skb) - skb_network_header(skb),
+			  IPPROTO_ESP, &cmd);
+	if (ret)
+		return ret;
 	if (skb_linearize_cow(skb) ||
 	    (skb_tailroom(skb) < tail && pskb_expand_head(skb, 0, tail, GFP_ATOMIC)))
 		return -ENOMEM;
@@ -953,10 +987,11 @@ static int esp_trs_output(struct caam_esp_sa *sa, struct sk_buff *skb)
 	job->outer_v6 = sa->outer_v6;
 	job->out_len = off + skb->len + tail;
 	job->req.cbk = esp_trs_output_job_done;
-	return esp_trs_submit(sa, job, skb_network_header(skb), ihl, skb->data, skb->len);
+	return esp_trs_submit(sa, job, skb_network_header(skb), ihl, skb->data, skb->len,
+			      cmd);
 }
 
-/* The SEC returned the IP header with N in its NH byte and the length fixed. */
+/* The SEC returned the IP headers with N in the NH byte and the length fixed. */
 static void esp_trs_input_job_done(struct caam_drv_req *req, u32 status)
 {
 	struct esp_job job;
@@ -965,13 +1000,11 @@ static void esp_trs_input_job_done(struct caam_drv_req *req, u32 status)
 	int nexthdr;
 
 	if (!status) {
-		if (job.outer_v6) {
+		if (job.outer_v6)
 			len = sizeof(struct ipv6hdr) + ntohs(ipv6_hdr(skb)->payload_len);
-			nexthdr = ipv6_hdr(skb)->nexthdr;
-		} else {
+		else
 			len = ntohs(ip_hdr(skb)->tot_len);
-			nexthdr = ip_hdr(skb)->protocol;
-		}
+		nexthdr = skb_network_header(skb)[job.nh_pos];
 		if (len >= job.hdr_len && len <= job.out_len) {
 			struct xfrm_offload *xo = xfrm_offload(skb);
 
@@ -996,15 +1029,19 @@ static void esp_trs_input_job_done(struct caam_drv_req *req, u32 status)
 /* In place: the header stays, the payload moves down over ESP header and IV. */
 static int esp_trs_input(struct caam_esp_sa *sa, struct sk_buff *skb)
 {
-	unsigned int ihl = esp_trs_ihl(sa);
 	unsigned int hlen = sizeof(struct ip_esp_hdr) + sa->iv_len;
-	int off = -skb_network_offset(skb);
+	int ihl = -skb_network_offset(skb);
 	struct esp_job *job;
+	int nh_pos, ret;
+	u32 cmd;
 
-	if (off != (int)ihl)
-		return off > (int)ihl ? -EOPNOTSUPP : -EINVAL;
-	if (skb->len < hlen + 2 + sa->icv_len ||
-	    ip_hdr(skb)->version != (sa->outer_v6 ? 6 : 4))
+	/* The byte that led the stack here; xfrm6_transport_finish() writes it. */
+	nh_pos = sa->outer_v6 ? IP6CB(skb)->nhoff : offsetof(struct iphdr, protocol);
+	ret = esp_trs_cmd(sa, skb, ihl, nh_pos, 0, &cmd);
+	if (ret)
+		return ret;
+	if (skb_network_header(skb)[nh_pos] != IPPROTO_ESP ||
+	    skb->len < hlen + 2 + sa->icv_len)
 		return -EINVAL;
 	if (skb_linearize_cow(skb))
 		return -ENOMEM;
@@ -1014,12 +1051,13 @@ static int esp_trs_input(struct caam_esp_sa *sa, struct sk_buff *skb)
 	job->skb = skb;
 	job->iv_len = sa->iv_len;
 	job->hdr_len = ihl;
+	job->nh_pos = nh_pos;
 	job->outer_v6 = sa->outer_v6;
 	job->has_mac = false;
 	job->out_len = ihl + skb->len - hlen - sa->icv_len;
 	job->req.cbk = esp_trs_input_job_done;
 	return esp_submit(sa, job, skb_network_header(skb), ihl + skb->len,
-			  skb_network_header(skb), 0);
+			  skb_network_header(skb), cmd);
 }
 
 int caam_esp_output(struct caam_esp_sa *sa, struct sk_buff *skb)

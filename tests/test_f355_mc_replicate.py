@@ -57,9 +57,12 @@ def check_generated_source(root: Path) -> None:
         # D1: DDR records only; no MURAM or CC match-row write.
         for banned in ("muram_offset_to_vbase", "iowrite", "fman_muram_alloc"):
             assert banned not in body, banned
-    for body in (add, upd):
+    for body, table in ((add, "table_idx"), (upd, "0")):
         assert "mutex_lock(&pcd->fe_lock);" in body
-        assert "fman_pcd_mc_table_locked(pcd, hw_port_id, key, &t)" in body
+        assert f"fman_pcd_mc_table_locked(pcd, hw_port_id, {table}, key, key_size, &t)" in " ".join(body.split())
+    # Bridged roots: only add, only the 16-byte key, in any L2_DA row.
+    assert "if (key_size != FMAN_PCD_FE_ROUTED_KEY_SIZE)" in upd
+    assert "fman_pcd_mc_encode_bridged_root" in add
     assert "FMAN_PCD_FE_OWNER_MC, owner_token" in add
     assert "fman_pcd_ehash_bucket_publish(t, index, NULL, &old_cu)" in add
     assert "if (fman_pcd_ehash_sync(t, &extc))" in add

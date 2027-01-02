@@ -1,9 +1,10 @@
-"""F-355: routed multicast replication roots and member chains (W3-5).
+"""F-355: multicast replication roots and member chains (W3-5).
 
 Adds FMAN_PCD_FE_OWNER_MC ehash roots to fman_pcd.c: a root record in the
 ingress port's routed table runs 04 11 12 21|29 02 and its REPLICATE_PKT
 (0x02) parameter points at a chain of up to eight keyless member records
-(41 INSERT_L2_HDR, 01 ENQUEUE_PKT) from the same table's DDR record pool.
+([42 INSERT_VLAN_HDR,] 41 INSERT_L2_HDR, 01 ENQUEUE_PKT) from the same table's DDR record pool.
+A bridged root sits in the L2_DA table instead and keeps the TTL: 04 11 12 02.
 No MURAM is written. A membership change builds a new chain, swaps the
 root's 8-byte-aligned pointer with one 64-bit store and runs INV0 SYNC; on
 a SYNC timeout the old chain is quarantined with the table poisoned and
@@ -90,7 +91,8 @@ static int fman_pcd_mc_chain_build(struct fman_pcd_ehash_table *t, u32 enq_off,
 \t\t*(__be32 *)(ctx + FMAN_FE_CTX_MUX_OFF) = cpu_to_be32(enq_off);
 \t\t*(__be32 *)(ctx + FMAN_FE_CTX_ENQ_OFF) =
 \t\t\tcpu_to_be32(m[i].tx_fqid & 0x00ffffff);
-\t\terr = fman_pcd_mc_encode_member(c->rec[i], &m[i], next,
+\t\terr = fman_pcd_mc_encode_member(c->rec[i], &m[i],
+\t\t\t\t\t\t(u32)t->pcd->fe_stats_off, next,
 \t\t\t\t\t\t(u64)c->dma[i] +
 \t\t\t\t\t\tFMAN_EHASH_FLOW_REC_SIZE);
 \t\tif (err) {
@@ -102,10 +104,11 @@ static int fman_pcd_mc_chain_build(struct fman_pcd_ehash_table *t, u32 enq_off,
 \treturn 0;
 }
 
-/* F-355: the routed table of an armed port, refusing what row 0 cannot
- * reach (F-323: a G4 class owns the UDP HXS). Caller holds fe_lock. */
+/* F-355: the root's table on an armed port. Routed: refuse what row 0
+ * cannot reach (F-323: a G4 class owns the UDP HXS). Bridged: the port's
+ * own L2_DA table, row 0 or a class. Caller holds fe_lock. */
 static int fman_pcd_mc_table_locked(struct fman_pcd *pcd, u8 hw_port_id,
-\t\t\t\t    const u8 *key,
+\t\t\t\t    u8 table_idx, const u8 *key, u8 key_size,
 \t\t\t\t    struct fman_pcd_ehash_table **tp)
 {
 \tstruct fman_pcd_fe_port *fp;
@@ -116,15 +119,16 @@ static int fman_pcd_mc_table_locked(struct fman_pcd *pcd, u8 hw_port_id,
 \terr = fman_pcd_fe_flow_ready_locked(pcd, hw_port_id);
 \tif (err)
 \t\treturn err;
-\thxs = fman_pcd_fe_hxs_for_l4_proto(key[41]);
+\thxs = key_size == FMAN_PCD_FE_ROUTED_KEY_SIZE ?
+\t      fman_pcd_fe_hxs_for_l4_proto(key[41]) : 0;
 \tfp = fman_pcd_fe_port_find(pcd, hw_port_id);
 \tfor (c = 0; hxs && fp && c < FMAN_PCD_FE_MAX_CLASSES; c++)
 \t\tif (fp->classes[c].active && fp->classes[c].hxs_slot == hxs)
 \t\t\treturn -EBUSY;
-\tt = fman_pcd_ehash_table_for_port(pcd, hw_port_id);
+\tt = fman_pcd_ehash_table_for_port_class(pcd, hw_port_id, table_idx);
 \tif (!t)
 \t\treturn -ENODEV;
-\tif (t->key_size != FMAN_PCD_FE_ROUTED_KEY_SIZE)
+\tif (t->key_size != key_size)
 \t\treturn -EINVAL;
 \tif (t->draining)
 \t\treturn -ESHUTDOWN;
@@ -137,18 +141,26 @@ static int fman_pcd_mc_table_locked(struct fman_pcd *pcd, u8 hw_port_id,
 \treturn 0;
 }
 
-static int fman_pcd_mc_args_ok(struct fman *fm, const u8 *key, u8 key_size,
+static int fman_pcd_mc_args_ok(struct fman *fm, u8 table_idx,
+\t\t\t       const u8 *key, u8 key_size,
 \t\t\t       const struct fman_pcd_mc_member *m,
 \t\t\t       unsigned int n, u64 owner_token)
 {
-\tif (!fm || !key || key_size != FMAN_PCD_FE_ROUTED_KEY_SIZE ||
-\t    !owner_token || key[41] != 17)	/* UDP */
+\tif (!fm || !key || !owner_token)
 \t\treturn -EINVAL;
+\tif (key_size == FMAN_PCD_FE_ROUTED_KEY_SIZE) {
+\t\tif (table_idx || key[41] != 17)\t/* UDP */
+\t\t\treturn -EINVAL;
+\t} else if (key_size != FMAN_PCD_MC_BR_KEY_SIZE ||
+\t\t   table_idx > FMAN_PCD_FE_MAX_CLASSES) {
+\t\treturn -EINVAL;
+\t}
 \treturn fman_pcd_mc_members_check(m, n);
 }
 
-int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, const u8 *key,
-\t\t\t    u8 key_size, const struct fman_pcd_mc_member *m,
+int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, u8 table_idx,
+\t\t\t    const u8 *key, u8 key_size,
+\t\t\t    const struct fman_pcd_mc_member *m,
 \t\t\t    unsigned int n, u64 owner_token)
 {
 \tstruct fman_pcd_ehash_cu *old_cu = NULL;
@@ -164,7 +176,7 @@ int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, const u8 *key,
 \tu8 *r, *ctx;
 \tint err;
 
-\terr = fman_pcd_mc_args_ok(fm, key, key_size, m, n, owner_token);
+\terr = fman_pcd_mc_args_ok(fm, table_idx, key, key_size, m, n, owner_token);
 \tif (err)
 \t\treturn err;
 \tpcd = fman_get_pcd(fm);
@@ -172,7 +184,8 @@ int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, const u8 *key,
 \t\treturn -ENXIO;
 
 \tmutex_lock(&pcd->fe_lock);
-\terr = fman_pcd_mc_table_locked(pcd, hw_port_id, key, &t);
+\terr = fman_pcd_mc_table_locked(pcd, hw_port_id, table_idx, key,
+\t\t\t\t       key_size, &t);
 \tif (err)
 \t\tgoto out;
 \terr = fman_pcd_ehash_token_add_check(t, key, key_size,
@@ -205,9 +218,10 @@ int fman_pcd_fe_mc_root_add(struct fman *fm, u8 hw_port_id, const u8 *key,
 \tctx = r + FMAN_EHASH_FLOW_REC_SIZE;
 \t*(__be32 *)(ctx + FMAN_FE_CTX_MUX_OFF) = cpu_to_be32((u32)enq_obj->muram_off);
 \t*(__be32 *)(ctx + FMAN_FE_CTX_ENQ_OFF) = cpu_to_be32(miss_fqid & 0x00ffffff);
-\terr = fman_pcd_mc_encode_root(r, key, m[0].eth_type,
-\t\t\t\t      (u32)pcd->fe_stats_off, (u64)c->dma[0],
-\t\t\t\t      (u64)rdma + FMAN_EHASH_FLOW_REC_SIZE);
+\terr = (key_size == FMAN_PCD_MC_BR_KEY_SIZE ?
+\t       fman_pcd_mc_encode_bridged_root : fman_pcd_mc_encode_root)
+\t\t(r, key, m[0].eth_type, (u32)pcd->fe_stats_off,
+\t\t (u64)c->dma[0], (u64)rdma + FMAN_EHASH_FLOW_REC_SIZE);
 \tif (err) {
 \t\tdma_pool_free(t->rec_pool, r, rdma);
 \t\tkfree(flow);
@@ -275,7 +289,9 @@ int fman_pcd_fe_mc_root_update(struct fman *fm, u8 hw_port_id,
 \tu32 extc;
 \tint err;
 
-\terr = fman_pcd_mc_args_ok(fm, key, key_size, m, n, owner_token);
+\tif (key_size != FMAN_PCD_FE_ROUTED_KEY_SIZE)
+\t\treturn -EINVAL;
+\terr = fman_pcd_mc_args_ok(fm, 0, key, key_size, m, n, owner_token);
 \tif (err)
 \t\treturn err;
 \tpcd = fman_get_pcd(fm);
@@ -283,7 +299,7 @@ int fman_pcd_fe_mc_root_update(struct fman *fm, u8 hw_port_id,
 \t\treturn -ENXIO;
 
 \tmutex_lock(&pcd->fe_lock);
-\terr = fman_pcd_mc_table_locked(pcd, hw_port_id, key, &t);
+\terr = fman_pcd_mc_table_locked(pcd, hw_port_id, 0, key, key_size, &t);
 \tif (err)
 \t\tgoto out;
 \tf = fman_pcd_ehash_lookup(t, key, key_size);

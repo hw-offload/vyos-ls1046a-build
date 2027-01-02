@@ -188,9 +188,9 @@ def test_fdo_oot_safety_invariants():
     # FDO_VLANF_PUSH2 must never be passed raw into FMAN_PCD_VLANF_BRIDGE (bit 4)
     assert "FDO_VLANF_HW_MASK" in hdr
     assert "action.vlan_flags = key->vlan_edit_flags & FDO_VLANF_HW_MASK;" in flow
-    # Both W3-1 and W3-2 must remain opt-in (default false) until cold-boot DUT1 gates pass
+    # W3-1 stays opt-in until its cold-boot gate passes; W3-2 passed it, 802.1ad included
     assert "static bool fdo_dscp_pcp_offload;" in flow
-    assert "static bool fdo_qinq_offload;" in flow
+    assert "static bool fdo_qinq_offload = true;" in flow
     # PPPoE-over-QinQ must be refused fail-closed
     assert "if (pppoe && (key.vlan_edit_flags & FDO_VLANF_PUSH2))" in flow
     # Outer-first push handling and full nested VLAN upper walk

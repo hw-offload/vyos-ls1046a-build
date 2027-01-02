@@ -161,10 +161,13 @@ def test_failed_disengage_is_reported_and_retained(tmp_path):
                "EXPORT_SYMBOL_GPL(fdo_hw_offload_set_family);"),
         _slice(source, "void fdo_hw_pcd_teardown(void)\n{",
                'fdo_pr_dbg("hw: pcd teardown complete\\n");\n}'),
+        _slice(source, "static struct fman_pcd_plcr_hw_profile\nfdo_punt_rate_profile(",
+               "\n}\n\nstatic int fdo_hw_fe_engage_locked(").removesuffix(
+                   "\n\nstatic int fdo_hw_fe_engage_locked("),
         _slice(source, "static int fdo_hw_fe_engage_locked(struct fdo_hw_pcd *h, struct fdo_hw_port *p,\n"
                "\t\t\t\t   enum fman_pcd_fe_profile profile)\n{",
-               "\n}\n\nstatic int fdo_punt_rate_stats_get(").removesuffix(
-                   "\n\nstatic int fdo_punt_rate_stats_get("),
+               "\n}\n\n/* Red packets on every port").removesuffix(
+                   "\n\n/* Red packets on every port"),
         _slice(source, "static int fdo_hw_offload_engage_profile(u8 hw_port_id,",
                "\n}\n\nint fdo_hw_offload_engage(").removesuffix(
                    "\n\nint fdo_hw_offload_engage("),

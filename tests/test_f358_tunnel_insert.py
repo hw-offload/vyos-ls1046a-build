@@ -57,7 +57,7 @@ def check_generated_sources(root: Path) -> None:
 
     add_key = _body(pcd, "static int fman_pcd_ehash_add_key(struct fman_pcd_ehash_table *t,")
     # Fail-closed validation before any allocation.
-    val = add_key.index("vlan && vlan->tnl_type")
+    val = add_key.index("if (vlan && vlan->tnl_type) {")
     assert val < add_key.index("kzalloc(sizeof(*flow), GFP_KERNEL)")
     v = add_key[val:add_key.index("BUILD_BUG_ON(sizeof(struct fman_ehash_ipsec_preempt_op)")]
     for need in ("vlan->natpt_dir || vlan->push_tpid2 || vlan->dscp_pcp_map",
@@ -67,7 +67,9 @@ def check_generated_sources(root: Path) -> None:
                  "vlan->egress_mtu", "vlan->sec_police", "vlan->dscp_fq_map",
                  "FMAN_PCD_VLANF_PUSH", "FMAN_PCD_VLANF_PPPOE_INSERT",
                  "FMAN_PCD_VLANF_BRIDGE", "FMAN_PCD_VLANF_OH_FRAG",
-                 "FMAN_PCD_VLANF_NATT_INBOUND", "FMAN_PCD_VLANF_FRAG_DISABLE",
+                 "FMAN_PCD_VLANF_NATT_INBOUND",
+                 # F-366 accepts it, together with an MTU
+                 "FMAN_PCD_VLANF_FRAG_DISABLE",
                  "> 256"):
         assert need in v, need
 
@@ -85,7 +87,10 @@ def check_generated_sources(root: Path) -> None:
     assert "l2poff += ALIGN(8 + vlan->tnl_hdr_len, 4);" in blk
     assert "l2_eth_type = vlan->tnl_type == 1 ? 0x86dd : 0x0800;" in blk
     # The tunnel rebuilds L2: 04/11/12 prefix forced, as for a VLAN edit.
-    assert add_key.count("FMAN_PCD_VLANF_PPPOE_INSERT))) ||\n\t\t\t    (vlan && vlan->tnl_type)) {") == 2
+    # F-366 adds the strip to the same two conditions.
+    forced = "(vlan->tnl_type || vlan->tnl_decap)" if "F-366" in pcd else "vlan->tnl_type"
+    assert add_key.count("FMAN_PCD_VLANF_PPPOE_INSERT))) ||\n"
+                         f"\t\t\t    (vlan && {forced})) {{") == 2
     # ENQ header-expansion size is the outer header length.
     assert "*(r + enqueue_off + 2) = vlan->tnl_hdr_len;\t/* F-358 hdr_xpnd_sz */" in add_key
 

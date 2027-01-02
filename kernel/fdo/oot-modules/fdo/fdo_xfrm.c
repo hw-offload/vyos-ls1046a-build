@@ -47,15 +47,16 @@ module_param_named(ipsec_ccm_test, fdo_ipsec_ccm_test, bool, 0644);
 MODULE_PARM_DESC(ipsec_ccm_test, "Allow rfc4309(ccm(aes)) IPsec offload (test only)");
 
 /*
- * W1-8: ESP transport mode, off by default. soc/fsl/caam_esp.h defines
+ * W1-8: ESP transport mode. soc/fsl/caam_esp.h defines
  * CAAM_ESP_TRANSPORT when esp_sa.c builds the legacy IPsec (PROTID 01h) PDBs.
- * Those cover IP headers without IPv4 options or IPv6 extension headers; the
- * CAAM driver refuses other frames, and XFRM counts and drops them, until the
- * NH-offset unit of fdo_xfrm_trs_dpovrd() is proven on silicon.
+ * Each frame with IPv4 options or IPv6 extension headers carries its header
+ * length and next-header offset in DPOVRD. The CAAM driver refuses what the SEC
+ * cannot parse (RM 9.1.4: more than one 32-bit IPv4 option or 96 bytes of IPv6
+ * extension headers), and XFRM counts and drops it.
  */
-static bool fdo_ipsec_transport;
+static bool fdo_ipsec_transport = true;
 module_param_named(ipsec_transport, fdo_ipsec_transport, bool, 0444);
-MODULE_PARM_DESC(ipsec_transport, "Offer ESP transport-mode packet offload (default: false)");
+MODULE_PARM_DESC(ipsec_transport, "Offer ESP transport-mode packet offload (default: true)");
 
 #ifdef CAAM_ESP_TRANSPORT
 #define FDO_CAAM_ESP_TRANSPORT	true
@@ -101,76 +102,6 @@ int fdo_xfrm_mode_check(const struct xfrm_state *x, bool transport)
 #ifdef FDO_KUNIT_EXPORTS
 EXPORT_SYMBOL_GPL(fdo_xfrm_mode_check);
 #endif
-
-#ifdef FDO_KUNIT_EXPORTS	/* no caller until the NH offset is proven (above) */
-/*
- * Describe the IP header at @iph (@len linear bytes) of a transport frame.
- * Encapsulating, the headers Linux keeps ahead of ESP (ip6_find_1stfragopt():
- * hop-by-hop, routing, destination options before a routing header) stay in
- * the clear and the last next-header byte names the payload. Decapsulating,
- * every option header up to ESP stays, and the byte must name ESP. The SEC
- * reads NH OFFSET 1 as the fixed header's byte (IPv4 9, IPv6 6) and larger
- * values as that many 8-byte units into the IPv6 header (SEC RM 9.1.4.3).
- */
-int fdo_xfrm_trs_hdr(const u8 *iph, unsigned int len, u8 family, bool encap,
-		     struct fdo_xfrm_trs_hdr *h)
-{
-	unsigned int off, nh_pos;
-	bool rhdr = false;
-	u8 nexthdr;
-
-	if (family == AF_INET) {
-		if (len < sizeof(struct iphdr) || (iph[0] >> 4) != 4)
-			return -EINVAL;
-		off = (iph[0] & 0x0f) * 4U;
-		if (off < sizeof(struct iphdr) || off > len)
-			return -EINVAL;
-		nh_pos = offsetof(struct iphdr, protocol);
-		nexthdr = iph[nh_pos];
-	} else if (family == AF_INET6) {
-		if (len < sizeof(struct ipv6hdr) || (iph[0] >> 4) != 6)
-			return -EINVAL;
-		off = sizeof(struct ipv6hdr);
-		nh_pos = offsetof(struct ipv6hdr, nexthdr);
-		nexthdr = iph[nh_pos];
-		for (;;) {
-			if (nexthdr == NEXTHDR_ROUTING)
-				rhdr = true;
-			else if (nexthdr != NEXTHDR_HOP &&
-				 !(nexthdr == NEXTHDR_DEST && (!encap || !rhdr)))
-				break;
-			if (off + 2 > len)
-				return -EINVAL;
-			nh_pos = off;
-			nexthdr = iph[off];
-			off += (iph[off + 1] + 1U) * 8U;
-			if (off > FDO_XFRM_TRS_HDR_MAX)
-				return -E2BIG;
-			if (off > len)
-				return -EINVAL;
-		}
-	} else {
-		return -EINVAL;
-	}
-	if (off > FDO_XFRM_TRS_HDR_MAX)
-		return -E2BIG;
-	if (!encap && nexthdr != IPPROTO_ESP)
-		return -EPROTO;
-	h->len = off;
-	h->nh_off = nh_pos < sizeof(struct ipv6hdr) ? 1 : nh_pos / 8;
-	h->nexthdr = nexthdr;
-	return 0;
-}
-EXPORT_SYMBOL_GPL(fdo_xfrm_trs_hdr);
-
-/* SEC RM table 9-13: OVRD | IP Header Length | NH OFFSET | Next Header (encap) */
-u32 fdo_xfrm_trs_dpovrd(const struct fdo_xfrm_trs_hdr *h, bool encap)
-{
-	return BIT(31) | (u32)h->len << 16 | (u32)h->nh_off << 8 |
-	       (encap ? IPPROTO_ESP : 0);
-}
-EXPORT_SYMBOL_GPL(fdo_xfrm_trs_dpovrd);
-#endif /* FDO_KUNIT_EXPORTS */
 
 /*
  * Fill in the SEC's parameters for @x, or refuse it. XFRM does not process the
@@ -416,6 +347,7 @@ struct fdo_xfrm_sa {
 	u8 inner_family;
 	u8 wan_port;
 	u8 esp_class_idx;
+	u8 esp_claim_port;	/* holds fdo_hw_g4_esp_takeover(), 0 = none */
 	u8 oh_esp_class_idx;
 	u8 natt_in_table_idx;
 	u8 natt_in_slot;
@@ -1029,6 +961,14 @@ static int fdo_steer_params(const struct xfrm_state *x, struct net_device *dev, 
 	return ret;
 }
 
+/* The SA has no record in the port's ESP class any more. May sleep. */
+static void fdo_xfrm_esp_unclaim(struct fdo_xfrm_sa *sa)
+{
+	if (sa->esp_claim_port)
+		fdo_hw_g4_esp_release(sa->esp_claim_port);
+	sa->esp_claim_port = 0;
+}
+
 /*
  * Check inbound SA eligibility for W1-5 steering (WAN G4 ESP -> SEC -> O/H 0x05 -> to_cp).
  * Refuses VTI (if_id != 0), AF_UNSPEC without ipsec_in_mixed, byte/packet
@@ -1070,9 +1010,10 @@ static int fdo_steer_in_prepare(const struct xfrm_state *x, struct net_device *d
 		}
 		mutex_unlock(&fdo_xfrm_esp_lock);
 	} else {
-		ret = fdo_hw_g4_esp_ensure(port, &sa->esp_class_idx);
+		ret = fdo_hw_g4_esp_takeover(port, &sa->esp_class_idx);
 		if (ret)
 			return ret;
+		sa->esp_claim_port = port;
 	}
 
 	mutex_lock(&steer_lock);
@@ -2262,6 +2203,7 @@ static void fdo_xfrm_sa_release(struct work_struct *work)
 			return;
 		}
 		synchronize_net();
+		fdo_xfrm_esp_unclaim(sa);
 		/* Step 5: all hardware references gone -> safe to release dev & tag. */
 		if (sa->dev)
 			dev_put(sa->dev);
@@ -2405,6 +2347,7 @@ static int fdo_xfrm_state_add(struct net_device *dev, struct xfrm_state *x,
 	} else if (!p.encap && tunnel_steer) {
 		ret = fdo_steer_in_prepare(x, dev, port, sa, &p);
 		if (ret) {
+			fdo_xfrm_esp_unclaim(sa);
 			if (sa->to_cp_retained) {
 				fdo_pr_warn("IPsec: inbound SA 0x%08x unwind retained to_cp; refusing SA\n",
 					    be32_to_cpu(x->id.spi));
@@ -2420,6 +2363,7 @@ static int fdo_xfrm_state_add(struct net_device *dev, struct xfrm_state *x,
 	if (IS_ERR(sa->sec)) {
 		ret = PTR_ERR(sa->sec);
 		if (sa->in_steered) {
+			fdo_xfrm_esp_unclaim(sa);
 			if (!fdo_steer_stop_fq(&sa->from_sec, false) &&
 			    !fdo_steer_stop_fq(&sa->to_cp, true)) {
 				ida_free(&fdo_xfrm_tag_ida, sa->vlan_tag);

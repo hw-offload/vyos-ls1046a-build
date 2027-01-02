@@ -35,7 +35,7 @@ static u32 jhash2(const u32 *k, u32 n, u32 seed)
 #define FDO_NATF_SNAT 1u
 #define FDO_NATF_DNAT 2u
 struct fdo_flow_key { u8 l3_proto, l4_proto; u8 src_ip[16], dst_ip[16]; u8 nat_flags; u8 nat_src_ip[16], nat_dst_ip[16];
-                      u16 egress_mtu; };
+                      u16 egress_mtu; u8 tnl_type; };
 #include "body.h"
 
 static struct fdo_flow_key k(u8 l3, u8 l4, u8 s, u8 d, u16 mtu)

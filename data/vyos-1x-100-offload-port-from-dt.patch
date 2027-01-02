@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: VyOS maintainers <maintainers@vyos.io>
+Subject: [PATCH] offload: find the FMan port from the device tree, not the name
+
+set_fdo_offload() mapped eth0-eth4 to FMan ports in front-panel order. The
+names follow that order only after VyOS has renamed the ports, which needs a
+persistent /config. On a live boot they keep the probe order, so "offload
+ipv4" on one RJ45 port engaged another one, management included.
+---
+diff --git a/python/vyos/ifconfig/ethernet.py b/python/vyos/ifconfig/ethernet.py
+index 0d6c80739..62a363509 100644
+--- a/python/vyos/ifconfig/ethernet.py
++++ b/python/vyos/ifconfig/ethernet.py
+@@ -393,12 +393,15 @@ def set_fdo_offload(self, family_mask: int):
+         engaged port; the global fdo.* module parameters are their kill
+         switches.
+         """
+-        # Physical ingress FMan hwport IDs (DT-authoritative, all five ports).
+-        port_map = {
+-            'eth0': '0x0c', 'eth1': '0x0d', 'eth2': '0x09',
+-            'eth3': '0x10', 'eth4': '0x11',
++        # FMan RX port of each LS1046A MAC, by device-tree node: an interface
++        # name follows the front panel only after VyOS has renamed the ports
++        mac_port = {
++            'ethernet@e2000': '0x09', 'ethernet@e8000': '0x0c',
++            'ethernet@ea000': '0x0d', 'ethernet@f0000': '0x10',
++            'ethernet@f2000': '0x11',
+         }
+-        port = port_map.get(self.ifname)
++        node = os.path.realpath(f'/sys/class/net/{self.ifname}/device/of_node')
++        port = mac_port.get(os.path.basename(node))
+         if port is None:
+             return
+ 

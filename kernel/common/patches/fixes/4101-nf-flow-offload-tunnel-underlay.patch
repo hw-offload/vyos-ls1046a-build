@@ -1,0 +1,224 @@
+From: VyOS LS1046A maintainers <ask20@vyos-ls1046a-build>
+Subject: [PATCH] netfilter: flowtable: follow a tunnel's underlay to the port
+
+A rule for a flow that leaves by sit or ip6_tnl was only complete when the
+outer route left by the port itself. Over a VLAN device, a bridge or a PPPoE
+session the flow stayed in software, although that is how most WAN links look.
+
+Walk on from the outer route's device with dev_fill_forward_path() and describe
+what it adds: PPPOE_PUSH and VLAN_PUSH actions behind the tunnel header, the
+concentrator as the destination, and the upper device's own source address. The
+software path does not change, it still ends at the tunnel device.
+
+Also describe an ip6_tnl that copies the inner traffic class (tos 1, as IPv4
+tunnels encode it) or the inner flow label, which an IPv4 packet does not have.
+---
+diff --git a/net/ipv6/ip6_tunnel.c b/net/ipv6/ip6_tunnel.c
+index cb3dc7c..7da42e6 100644
+--- a/net/ipv6/ip6_tunnel.c
++++ b/net/ipv6/ip6_tunnel.c
+@@ -1853,9 +1853,7 @@ static int ip6_tnl_fill_tunnel_path(struct net_device_path_ctx *ctx,
+ 	    ipv6_addr_any(&p->laddr) || ipv6_addr_any(&p->raddr) ||
+ 	    !p->hop_limit || p->fwmark || !(p->flags & IP6_TNL_F_CAP_XMIT) ||
+ 	    !(p->flags & IP6_TNL_F_IGN_ENCAP_LIMIT) ||
+-	    (p->flags & (IP6_TNL_F_USE_ORIG_TCLASS |
+-			 IP6_TNL_F_USE_ORIG_FLOWLABEL |
+-			 IP6_TNL_F_USE_ORIG_FWMARK)) ||
++	    (p->flags & IP6_TNL_F_USE_ORIG_FWMARK) ||
+ 	    t->encap.type != TUNNEL_ENCAP_NONE || !net_eq(t->net, dev_net(dev)))
+ 		return -EOPNOTSUPP;
+ 
+@@ -1889,8 +1887,13 @@ static int ip6_tnl_fill_tunnel_path(struct net_device_path_ctx *ctx,
+ 	path->dev = dev;
+ 	path->tunnel.family = AF_INET6;
+ 	path->tunnel.ttl = p->hop_limit;
+-	path->tunnel.tos = ip6_tclass(p->flowinfo);
+-	path->tunnel.flowlabel = p->flowinfo & IPV6_FLOWLABEL_MASK;
++	/* 1 is how IPv4 tunnels say "copy the inner one". An IPv4 packet has no
++	 * flow label to copy, so that flag means a label per flow, as 0 does.
++	 */
++	path->tunnel.tos = p->flags & IP6_TNL_F_USE_ORIG_TCLASS ?
++			   1 : ip6_tclass(p->flowinfo) & ~INET_ECN_MASK;
++	path->tunnel.flowlabel = p->flags & IP6_TNL_F_USE_ORIG_FLOWLABEL ?
++				 0 : p->flowinfo & IPV6_FLOWLABEL_MASK;
+ 	path->tunnel.src_v6 = p->laddr;
+ 	path->tunnel.dst_v6 = p->raddr;
+ 	ether_addr_copy(ctx->daddr, path->tunnel.h_dest);
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index cc13c9c..9b6d23d 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -258,6 +258,12 @@ struct nf_flow_rule_tunnel {
+ 	struct ip_tunnel_info	info;
+ 	struct net_device	*dev;
+ 	u8			h_dest[ETH_ALEN];
++	u8			h_source[ETH_ALEN];
++	u8			encap_num;
++	struct {
++		u16		id;
++		__be16		proto;
++	} encap[NF_FLOW_TABLE_ENCAP_MAX];
+ };
+ 
+ static void flow_offload_tunnel_put(struct nf_flow_rule *flow_rule)
+@@ -269,11 +275,82 @@ static void flow_offload_tunnel_put(struct nf_flow_rule *flow_rule)
+ 	kfree(flow_rule->tunnel);
+ }
+ 
++/* From the device the outer packets leave by down to the port: the VLAN tags and
++ * the PPPoE session they get on the way, innermost first, and the addresses of
++ * the frame. Called under rcu_read_lock().
++ */
++static struct net_device *
++flow_offload_tunnel_walk(const struct net_device_path_stack *stack,
++			 struct nf_flow_rule_tunnel *tun)
++{
++	const struct net_device_path *path;
++	__be16 proto;
++	u16 id;
++	int i;
++
++	for (i = 0; i < stack->num_paths; i++) {
++		path = &stack->path[i];
++		if (!path->dev)
++			return NULL;
++		if (is_zero_ether_addr(tun->h_source))
++			ether_addr_copy(tun->h_source, path->dev->dev_addr);
++
++		switch (path->type) {
++		case DEV_PATH_ETHERNET:
++			if (path->dev->type != ARPHRD_ETHER ||
++			    !is_valid_ether_addr(tun->h_dest))
++				return NULL;
++			return (struct net_device *)path->dev;
++		case DEV_PATH_PPPOE:
++			ether_addr_copy(tun->h_dest, path->encap.h_dest);
++			fallthrough;
++		case DEV_PATH_VLAN:
++			id = path->encap.id;
++			proto = path->encap.proto;
++			break;
++		case DEV_PATH_BRIDGE:
++			if (path->bridge.vlan_mode == DEV_PATH_BR_VLAN_KEEP)
++				continue;
++			if (path->bridge.vlan_mode == DEV_PATH_BR_VLAN_UNTAG &&
++			    tun->encap_num) {
++				tun->encap_num--;
++				continue;
++			}
++			if (path->bridge.vlan_mode != DEV_PATH_BR_VLAN_TAG)
++				return NULL;
++			id = path->bridge.vlan_id;
++			proto = path->bridge.vlan_proto;
++			break;
++		default:
++			return NULL;
++		}
++		if (tun->encap_num == NF_FLOW_TABLE_ENCAP_MAX)
++			return NULL;
++		tun->encap[tun->encap_num].id = id;
++		tun->encap[tun->encap_num++].proto = proto;
++	}
++
++	return NULL;
++}
++
++static struct net_device *
++flow_offload_tunnel_underlay(const struct net_device *dev,
++			     struct nf_flow_rule_tunnel *tun)
++{
++	struct net_device_path_stack stack;
++
++	if (dev_fill_forward_path(dev, tun->h_dest, &stack) < 0)
++		return NULL;
++
++	return flow_offload_tunnel_walk(&stack, tun);
++}
++
+ static struct net_device *
+ flow_offload_tunnel_resolve(struct net *net,
+ 			    const struct flow_offload_tuple *tuple,
+ 			    const struct dst_entry *dst,
+-			    struct net_device_path *path)
++			    struct net_device_path *path,
++			    struct nf_flow_rule_tunnel *tun)
+ {
+ 	struct net_device_path_ctx ctx = { .tunnel = true };
+ 	struct net_device *dev, *lower = NULL;
+@@ -291,16 +368,10 @@ flow_offload_tunnel_resolve(struct net *net,
+ 	    path->type != DEV_PATH_TUNNEL)
+ 		goto out;
+ 
+-	/* Only a port: a VLAN, bridge, bond or PPPoE underlay has a path of its
+-	 * own, which this rule could not describe.
+-	 */
+-	lower = (struct net_device *)ctx.dev;
+-	if (lower->type != ARPHRD_ETHER || !net_eq(dev_net(lower), net) ||
+-	    lower->netdev_ops->ndo_fill_forward_path ||
+-	    !is_valid_ether_addr(path->tunnel.h_dest)) {
++	ether_addr_copy(tun->h_dest, path->tunnel.h_dest);
++	lower = flow_offload_tunnel_underlay(ctx.dev, tun);
++	if (lower && !net_eq(dev_net(lower), net))
+ 		lower = NULL;
+-		goto out;
+-	}
+ 	dev_hold(lower);
+ out:
+ 	rcu_read_unlock();
+@@ -324,18 +395,17 @@ flow_offload_tunnel_get(struct net *net, const struct flow_offload_tuple *tuple)
+ 	if (tuple->xmit_type != FLOW_OFFLOAD_XMIT_NEIGH || !dst)
+ 		return NULL;
+ 
+-	lower = flow_offload_tunnel_resolve(net, tuple, dst, &path);
+-	if (!lower)
++	tun = kzalloc(sizeof(*tun), GFP_KERNEL);
++	if (!tun)
+ 		return NULL;
+ 
+-	tun = kzalloc(sizeof(*tun), GFP_KERNEL);
+-	if (!tun) {
+-		dev_put(lower);
++	lower = flow_offload_tunnel_resolve(net, tuple, dst, &path, tun);
++	if (!lower) {
++		kfree(tun);
+ 		return NULL;
+ 	}
+ 
+ 	tun->dev = lower;
+-	ether_addr_copy(tun->h_dest, path.tunnel.h_dest);
+ 	tun->info.mode = IP_TUNNEL_INFO_TX;
+ 	key = &tun->info.key;
+ 	key->ttl = path.tunnel.ttl;
+@@ -401,7 +471,7 @@ static int flow_offload_eth_src(struct net *net,
+ 		fallthrough;
+ 	case FLOW_OFFLOAD_XMIT_NEIGH:
+ 		if (flow_rule->tunnel) {
+-			addr = flow_rule->tunnel->dev->dev_addr;
++			addr = flow_rule->tunnel->h_source;
+ 			break;
+ 		}
+ 		dev = dev_get_by_index(net, flow_offload_egress_ifindex(flow, dir));
+@@ -903,6 +973,23 @@ nf_flow_rule_route_common(struct net *net, const struct flow_offload *flow,
+ 		}
+ 	}
+ 
++	for (i = 0; flow_rule->tunnel && i < flow_rule->tunnel->encap_num; i++) {
++		struct flow_action_entry *entry;
++
++		entry = flow_action_entry_next(flow_rule);
++		if (!entry)
++			return -1;
++
++		if (flow_rule->tunnel->encap[i].proto == htons(ETH_P_PPP_SES)) {
++			entry->id = FLOW_ACTION_PPPOE_PUSH;
++			entry->pppoe.sid = flow_rule->tunnel->encap[i].id;
++		} else {
++			entry->id = FLOW_ACTION_VLAN_PUSH;
++			entry->vlan.vid = flow_rule->tunnel->encap[i].id;
++			entry->vlan.proto = flow_rule->tunnel->encap[i].proto;
++		}
++	}
++
+ 	other_tuple = &flow->tuplehash[!dir].tuple;
+ 
+ 	for (i = 0; i < other_tuple->encap_num; i++) {
